@@ -30,7 +30,8 @@ EVENT_NAME = 'newGeYi_WebUI'
 MAX_REQUEST_BYTES = 262144
 MAX_RESPONSE_BYTES = 900000
 WRITE_ACTIONS = {'config_save', 'config_reload', 'prompt_save',
-                 'relationship_set_stage', 'relationship_reset'}
+                 'relationship_set_stage', 'relationship_reset',
+                 'sponsor_update', 'sponsor_remove'}
 
 
 def _hash(value: bytes) -> str:
@@ -140,10 +141,7 @@ class Panel:
             if name == 'GEYI_API_KEY' or name.startswith('GEYI_KEY_'):
                 if value:
                     self._redactor.values.add(value.strip())
-        with runtime.gateway._lock:
-            for provider, _ in runtime.gateway._pairs:
-                if provider.api_key:
-                    self._redactor.values.add(provider.api_key)
+        self._collect_gateway_secrets(runtime.gateway)
         # 不调用会 mkdir/迁移/资源镜像的 get_*_path。运行时已经持有真实数据库路径。
         self._database = Path(runtime.store.path)
         self._state = self._database.parent
@@ -170,10 +168,18 @@ class Panel:
         for name, value in os.environ.items():
             if (name == 'GEYI_API_KEY' or name.startswith('GEYI_KEY_')) and value.strip():
                 self._redactor.values.add(value.strip())
-        with self.runtime.gateway._lock:
-            for provider, _ in self.runtime.gateway._pairs:
-                if provider.api_key:
-                    self._redactor.values.add(provider.api_key)
+        self._collect_gateway_secrets(self.runtime.gateway)
+
+    def _collect_gateway_secrets(self, gateway):
+        lanes = [('foreground', getattr(gateway, 'foreground', None)),
+                 ('background', getattr(gateway, 'background', None))]
+        if lanes[0][1] is None or lanes[1][1] is None:
+            lanes = [('foreground', gateway)]
+        for _, lane in lanes:
+            with lane._lock:
+                for provider, _ in lane._pairs:
+                    if provider.api_key:
+                        self._redactor.values.add(provider.api_key)
 
     def _append_log(self, level, message, ts=None):
         # 仅读明确属于插件的环境 key；不在日志 emit 时获取 gateway 锁。
@@ -279,21 +285,35 @@ class Panel:
 
     def _provider_status(self):
         gateway = self.runtime.gateway
-        with gateway._lock:
-            providers = []
-            for provider, state in gateway._pairs:
-                providers.append({
-                    'name': provider.name, 'model': provider.model, 'priority': provider.priority,
-                    'protocol': provider.protocol, 'kinds': sorted(provider.kinds or []),
-                    'manual_only': provider.manual_only, 'configured': bool(provider.api_key),
-                    'healthy': bool(state.healthy), 'fail_count': state.fail_count,
-                    'last_error': state.last_error, 'last_ok_at': state.last_ok_at,
-                    'last_fail_at': state.last_fail_at, 'last_probe_at': state.last_probe_at,
-                    'current': provider.name == gateway._current_name,
-                    'anchor': provider.name == gateway._anchor_name, 'hold': provider.name == gateway._hold_name,
-                })
-            status = {'current': gateway._current_name, 'anchor': gateway._anchor_name,
-                      'hold': gateway._hold_name, 'history': copy.deepcopy(gateway._history[-20:])}
+        lanes = [('foreground', getattr(gateway, 'foreground', None)),
+                 ('background', getattr(gateway, 'background', None))]
+        if lanes[0][1] is None or lanes[1][1] is None:
+            lanes = [('foreground', gateway)]
+        route_data = {}
+        for lane_name, lane in lanes:
+            with lane._lock:
+                providers = []
+                for provider, state in lane._pairs:
+                    providers.append({
+                        'name': provider.name, 'model': provider.model, 'priority': provider.priority,
+                        'protocol': provider.protocol, 'kinds': sorted(provider.kinds or []),
+                        'manual_only': provider.manual_only, 'configured': bool(provider.api_key),
+                        'healthy': bool(state.healthy), 'fail_count': state.fail_count,
+                        'last_error': state.last_error, 'last_ok_at': state.last_ok_at,
+                        'last_fail_at': state.last_fail_at, 'last_probe_at': state.last_probe_at,
+                        'current': provider.name == lane._current_name,
+                        'anchor': provider.name == lane._anchor_name, 'hold': provider.name == lane._hold_name,
+                        'lane': lane_name,
+                    })
+                route_data[lane_name] = {
+                    'providers': providers,
+                    'status': {'current': lane._current_name, 'anchor': lane._anchor_name,
+                               'hold': lane._hold_name, 'history': copy.deepcopy(lane._history[-20:])},
+                }
+        # Keep the original top-level providers/status fields for older panel clients.
+        providers = route_data['foreground']['providers']
+        status = route_data['foreground']['status']
+        status['routes'] = copy.deepcopy(route_data)
         return self._redactor.clean(providers), self._redactor.clean(status)
 
     def _overview(self):
@@ -530,6 +550,74 @@ class Panel:
         svc.reset(uid)
         return svc.snapshot(uid, log_limit=10)
 
+    # ---------- 赞助名单（按月计的时限，规则见 runtime/sponsors.py）----------
+    def _sponsor_list(self, params=None):
+        cfg = self.runtime.config
+        rows = sponsors.describe(cfg)
+        # 认人用：最近一次发言的 QQ 昵称 + 她被要求用的「叫我」称呼；查不到就空串（页面会提示）
+        store = getattr(self.runtime, 'store', None)
+        names = {}
+        if store is not None:
+            try:
+                names = store.latest_sender_names([r['user_id'] for r in rows])
+            except Exception:  # noqa: BLE001 - 查昵称失败不能让名单打不开
+                names = {}
+        for row in rows:
+            row['name'] = names.get(row['user_id'], '')
+            row['alias'] = aliases.get(store, row['user_id']) if store is not None else ''
+        return {'items': rows, 'total': len(rows), 'today': sponsors.today_of().isoformat(),
+                'active': sum(1 for r in rows if r['status'] != 'expired'),
+                'expired': sum(1 for r in rows if r['status'] == 'expired'),
+                'tier_names': {str(k): v for k, v in sponsors.TIER_NAMES.items()},
+                'max_months': sponsors.MAX_MONTHS}
+
+    @plugin_config.config_locked
+    def _sponsor_commit(self, changes):
+        candidate = copy.deepcopy(self.runtime.config)
+        candidate.update(changes)
+        plugin_config.save_config(candidate)
+        try:
+            self.runtime.commit_config(candidate, persist=False)
+        except Exception:
+            result = self._sponsor_list()
+            result['warnings'] = ['名单已保存；部分组件应用失败，请检查日志并重新加载']
+            return result
+        return self._sponsor_list()
+
+    def _sponsor_update(self, params):
+        """加人 / 续费 / 减月 / 改档 / 指定到期日：同一个入口，语义全在 sponsors.plan_member。"""
+        self._confirmed(params)
+        uid = self._user_id(params)
+        tier = params.get('tier')
+        if tier is not None:
+            tier = integer(tier, 'tier', 1, 2)
+        months = params.get('months')
+        if months is not None:
+            months = integer(months, 'months', -sponsors.MAX_MONTHS, sponsors.MAX_MONTHS)
+        expiry = params.get('expiry')
+        if expiry is not None:
+            expiry = sponsors.parse_day(expiry)
+            if expiry is None:
+                raise PanelError('expiry 必须是 YYYY-MM-DD')
+        if tier is None and months is None and expiry is None:
+            raise PanelError('至少给出 tier / months / expiry 之一')
+        with plugin_config.CONFIG_LOCK:
+            try:
+                changes = sponsors.plan_member(self.runtime.config, uid, tier=tier, months=months,
+                                               expiry=expiry)
+            except ValueError as exc:
+                raise PanelError(str(exc))
+            return self._sponsor_commit(changes)
+
+    def _sponsor_remove(self, params):
+        self._confirmed(params)
+        uid = self._user_id(params)
+        with plugin_config.CONFIG_LOCK:
+            changes = sponsors.plan_remove(self.runtime.config, uid)
+            if changes is None:
+                raise PanelError('这个号不在赞助名单里', 'not_found')
+            return self._sponsor_commit(changes)
+
     def _session_companion_set(self, params):
         self._confirmed(params)
         key = params.get('session_key')
@@ -708,6 +796,9 @@ class Panel:
                    'relationship_get': lambda: self._relationship_get(params),
                    'relationship_set_stage': lambda: self._relationship_set_stage(params),
                    'relationship_reset': lambda: self._relationship_reset(params),
+                   'sponsor_list': lambda: self._sponsor_list(params),
+                   'sponsor_update': lambda: self._sponsor_update(params),
+                   'sponsor_remove': lambda: self._sponsor_remove(params),
                    'session_companion_set': lambda: self._session_companion_set(params)}
         if not isinstance(action, str) or action not in actions:
             raise PanelError('未知 WebUI action', 'unknown_action')

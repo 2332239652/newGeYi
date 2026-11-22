@@ -132,6 +132,7 @@ class LiveContextStore:
         return [
             {
                 'role': turn.role,
+                'source_seq': turn.source_seq,
                 'sender_id': turn.sender_id,
                 'sender_name': turn.sender_name,
                 'content': turn.content,

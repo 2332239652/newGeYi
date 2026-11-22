@@ -17,17 +17,18 @@ import re
 import time
 from dataclasses import dataclass, field
 
-from .stages import ALLOWED_ADVANCE, MAX_STAGE
+from .stages import ALLOWED_ADVANCE, MAX_STAGE, THUNDER_EVENT
 
 # 视为"恶劣"的标签：连续出现会触发冷却/降级
 BAD_TAGS = frozenset({'rude', 'pushy', 'flirt_early', 'spam', 'lie'})
 ALL_TAGS = frozenset({'care', 'share', 'humor', 'curious_lore', 'respect', 'neutral',
                       'presence', 'event', 'judge_fail', 'overstep'} | BAD_TAGS)
+_DEFAULT_TAG_DAILY_LIMIT = 4
 
 
 @dataclass
 class Params:
-    thresholds: tuple = (0, 15, 50, 110, 190, 280)
+    thresholds: tuple = (0, 15, 50, 110, 170, 280)
     # 与 config.py 的线上默认保持一致；配置文件仍可按部署覆盖。
     min_days: tuple = (0, 1, 2, 5, 10, 15)
     daily_cap: tuple = (14, 14, 14, 12, 11, 10)
@@ -36,8 +37,8 @@ class Params:
     # 2026-11-06：单次上限从 2 提到 3。评审给 1~3 分（1=日常有来有往，2=明显用心，
     # 3=真的走进心里、一天最多一两次），这里只做保险夹紧。
     delta_max: int = 3
-    # 同一个标签每天最多记几次分。第四次起才归零，让长聊仍能稳定获得正反馈。
-    tag_daily_limit: int = 4
+    # 默认同标签前四次按常规计分，第五、六次仅 +2 或 +3 的互动额外乘 0.5。
+    tag_daily_limit: int = _DEFAULT_TAG_DAILY_LIMIT
     max_affection: float = 300.0
     presence_bonus: int = 1
     lock_hours: float = 4.0
@@ -47,7 +48,7 @@ class Params:
     # A/B 是旧版关卡，保留在 stages.EVENTS 里兼容旧存档，但不再挂到任何一档上）。
     # 2026-11-17：「特别的人」这一档改回 B（说出心意）——最高阶段本就必须先把心意说出口，
     # 否则用户能和歌伊升到最亲密，却从没听她说过一次喜欢。
-    event_stages: dict = field(default_factory=lambda: {1: 'C', 2: 'D', 3: 'E', 4: 'F', 5: 'B'})
+    event_stages: dict = field(default_factory=lambda: {1: 'C', 2: 'D', 3: 'E', 4: THUNDER_EVENT, 5: 'B'})
     event_timeout_turns: int = 6
     event_bonus: float = 4.0
     # 边际递减：当天已经记过 `diminish_after` 次有效互动之后，
@@ -123,6 +124,10 @@ class Relation:
     mood_until: float = 0.0
     flags: dict = field(default_factory=dict)
     updated_at: float = 0.0
+
+    @property
+    def thunder_pending(self) -> bool:
+        return self.stage == 3 and self.flags.get('pending_event') == THUNDER_EVENT
 
     def to_row(self) -> dict:
         data = {
@@ -206,7 +211,17 @@ def _gate_cap(rel: Relation, p: Params) -> float:
     return p.thresholds[nxt] if blocked else p.max_affection
 
 
+def _clear_thunder_progress(rel: Relation) -> None:
+    rel.flags.pop('event_F_disclosure', None)
+    rel.flags.pop('event_F_disclosed_at', None)
+    rel.flags.pop('event_F_response_turns', None)
+
+
 def _try_advance(rel: Relation, now: float, p: Params, out: Outcome) -> None:
+    if rel.flags.get('pending_event') == THUNDER_EVENT and not rel.thunder_pending:
+        _clear_thunder_progress(rel)
+        rel.flags['pending_event'] = ''
+        rel.flags['event_turns'] = 0
     if rel.stage >= MAX_STAGE:
         return
     today = day_key(now)
@@ -218,8 +233,15 @@ def _try_advance(rel: Relation, now: float, p: Params, out: Outcome) -> None:
     event = p.event_stages.get(nxt)
     if event and not rel.flags.get(f'event_{event}_done'):
         if not rel.flags.get('pending_event'):
+            if event == THUNDER_EVENT:
+                _clear_thunder_progress(rel)
             rel.flags['pending_event'] = event
             rel.flags['event_turns'] = 0
+            # 「第一次触及门槛」的时刻：私聊主动搭话据此在半小时后发起第一次升段剧情尝试
+            # （见 routing/private_active.py）；重置尝试计数，免得沿用上一次事件的。
+            rel.flags['event_started_at'] = float(now)
+            rel.flags['pa_event_attempts'] = 0
+            rel.flags.pop('pa_event_last_at', None)
             out.event_started = event
         return
     rel.stage = nxt
@@ -234,6 +256,10 @@ def _try_demote(rel: Relation, now: float, p: Params, out: Outcome) -> None:
         return
     floor = max(0.0, p.thresholds[rel.stage] - p.demote_margin)
     if rel.affection <= floor and rel.bad_streak >= p.bad_streak_lock:
+        if rel.flags.get('pending_event') == THUNDER_EVENT:
+            _clear_thunder_progress(rel)
+            rel.flags['pending_event'] = ''
+            rel.flags['event_turns'] = 0
         rel.stage -= 1
         rel.stage_since = now
         rel.affection = p.thresholds[rel.stage] + 5.0
@@ -243,8 +269,12 @@ def _try_demote(rel: Relation, now: float, p: Params, out: Outcome) -> None:
         out.note = (out.note + ' demoted').strip()
 
 
-def apply_delta(rel: Relation, delta: int, tag: str, now: float, p: Params) -> Outcome:
-    """应用一次加减分。所有夹紧、递减、门槛都在这里。"""
+def apply_delta(rel: Relation, delta: int, tag: str, now: float, p: Params,
+                scale: float = 1.0) -> Outcome:
+    """应用一次加减分。所有夹紧、递减、门槛都在这里。
+
+    `scale` 只缩放**加分**（沉浸篇章按系数折算，其余夹紧/递减/日上限照旧）；扣分不缩放。
+    """
     out = Outcome(stage_before=rel.stage, stage_after=rel.stage)
     out.new_day = touch_day(rel, now)
     tag = tag if tag in ALL_TAGS else 'neutral'
@@ -260,12 +290,16 @@ def apply_delta(rel: Relation, delta: int, tag: str, now: float, p: Params) -> O
         else:
             seen = int(rel.tag_counts.get(tag, 0))
             limit = max(1, int(p.tag_daily_limit))
-            if seen >= limit:
-                # 这个标签今天已经达到上限：不再计分（但新一轮对话可以换别的标签）。
+            discounted_repeat = (
+                limit == _DEFAULT_TAG_DAILY_LIMIT and limit <= seen < limit + 2
+                and delta >= 2 and tag != 'presence'
+            )
+            if seen >= limit and not discounted_repeat:
                 out.note = 'diminished'
             else:
-                # 每次在上限以内都独立计分，不按已记次数额外扣减 delta。
-                eff = delta * p.stage_factor[rel.stage]
+                eff = delta * p.stage_factor[rel.stage] * max(0.0, float(scale))
+                if discounted_repeat:
+                    eff *= 0.5
                 # 边际递减：当天前 `diminish_after` 次有效互动足额，之后每句打折。
                 # presence 不参与（它本身就是"每天来一次"的固定小奖励）。
                 if tag != 'presence' and p.diminish_after > 0:
@@ -315,6 +349,8 @@ def apply_presence(rel: Relation, now: float, p: Params) -> Outcome:
 def complete_event(rel: Relation, event: str, now: float, p: Params) -> Outcome:
     """羁绊事件演完：置位 + 小额加分 + 尝试升级。"""
     out = Outcome(stage_before=rel.stage, stage_after=rel.stage)
+    if event == THUNDER_EVENT:
+        _clear_thunder_progress(rel)
     out.new_day = touch_day(rel, now)
     rel.flags[f'event_{event}_done'] = True
     rel.flags['pending_event'] = ''
@@ -340,6 +376,9 @@ def set_stage(rel: Relation, stage: int, now: float, p: Params) -> None:
     for nxt, event in p.event_stages.items():
         if nxt <= stage:
             rel.flags[f'event_{event}_done'] = True
+    _clear_thunder_progress(rel)
+    if rel.flags.get('pending_event') == THUNDER_EVENT:
+        rel.flags['event_turns'] = 0
     rel.flags['pending_event'] = ''
     rel.flags['impression_dirty'] = True
     rel.updated_at = now

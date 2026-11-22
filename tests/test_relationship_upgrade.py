@@ -15,11 +15,13 @@ import os
 import tempfile
 import time
 import unittest
+from collections import Counter
 from pathlib import Path
 
 _SCRATCH = tempfile.mkdtemp(prefix='geyi_rel_upgrade_tests_')
 os.environ['GEYI_DATA_DIR'] = _SCRATCH
 
+from newGeYi.tests._shipped import requires_full_worldbook  # noqa: E402
 from newGeYi.memory.worldbook import WorldbookService  # noqa: E402
 from newGeYi.models import IncomingMessage, SessionKey  # noqa: E402
 from newGeYi.relationship import service as SV  # noqa: E402
@@ -32,6 +34,7 @@ BOT = 'hash'
 USER = '1000000002'
 DAY = 86400.0
 # tests/ -> newGeYi/docs/...；tests/ -> newGeYi/data/ 是插件自带的真实数据源
+DOC_PATH = Path(__file__).resolve().parents[1] / 'docs' / 'GALGAME_UX_UPGRADE_v2.11.md'
 WORLDBOOK_PATH = Path(__file__).resolve().parents[1] / 'data' / 'worldbook.json'
 
 
@@ -176,16 +179,23 @@ class StageUpShowcaseTest(unittest.TestCase):
         self.svc.save(rel)
         self.assertNotIn(STAGE_UP_HINTS[2], self.svc.feeling(self.uid))   # 24h 后自然失效
 
-    def test_stage_prompts_and_event_criteria_are_present(self):
+    def test_design_doc_texts_are_verbatim(self):
+        doc = DOC_PATH.read_text(encoding='utf-8')
         for stage in range(1, MAX_STAGE + 1):
-            self.assertTrue(STAGE_UP_CUES[stage])
-            self.assertTrue(STAGE_UP_HINTS[stage])
-        for key in 'CDEFG':
-            event = EVENTS[key]
-            self.assertTrue(event['title'])
-            self.assertTrue(event['guide'])
-            self.assertTrue(event['judge_criteria'])
-            self.assertNotIn(event['judge_criteria'], event['guide'])
+            self.assertIn(STAGE_UP_CUES[stage], doc, f'stage {stage} 升级演出文案与设计文档不一致')
+            self.assertIn(STAGE_UP_HINTS[stage], doc, f'stage {stage} 关系提示文案与设计文档不一致')
+        # 首尾串都取自设计文档的「B) 引导文案」与「D) 完成后台词」原文
+        heads_and_tails = {
+            'C': ('你正在教堂侧院整理刚晒干的白魔法草药', '谢谢你，比我一个人快多了。'),
+            'D': ('你刚在教会茶水间泡好一壶温热的洋甘菊茶', '慢慢喝，壶里还温着呢。'),
+            'E': ('教堂的晚钟快要敲响', '晚风吹过来的时候，好像什么都不用急着说。'),
+            'G': ('知道他快要暂时离开或结束今天的对话', '那说好了。'),
+        }
+        for key, (head, tail) in heads_and_tails.items():
+            self.assertIn(key, EVENTS)
+            self.assertIn(head, EVENTS[key]['guide'], key)
+            self.assertIn(tail, EVENTS[key]['guide'], key)
+            self.assertTrue(EVENTS[key]['title'])
 
 
 class NoteMergeTest(unittest.TestCase):
@@ -403,20 +413,50 @@ class EventTimeoutServiceTest(unittest.TestCase):
         self.assertTrue(rel.flags.get('event_C_done'))
 
 
+@requires_full_worldbook
 class ShippedTopicsTest(unittest.TestCase):
+    """D) 发布版 worldbook.json：26 条新谈资可加载、逐字、UTF-8 无 BOM、每档可见。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.raw = json.loads(WORLDBOOK_PATH.read_text(encoding='utf-8'))
+        cls.doc = DOC_PATH.read_text(encoding='utf-8')
+        cls.wb = WorldbookService(str(WORLDBOOK_PATH))
+        cls.entries = [e for e in cls.raw['entries'] if str(e.get('id', '')).startswith('topic-gal-')]
+
+    def test_twenty_six_new_topics_are_loaded(self):
+        self.assertEqual(len(self.entries), 26)
+        self.assertEqual(Counter(e['min_stage'] for e in self.entries),
+                         {0: 4, 1: 4, 2: 4, 3: 4, 4: 5, 5: 5})
+        loaded_ids = {str(e.get('id')) for e in self.wb.entries}
+        for entry in self.entries:
+            self.assertIn(entry['id'], loaded_ids)
+            self.assertTrue(entry.get('topic'))
+            self.assertEqual(entry.get('scope'), 'private')
+            self.assertEqual(entry.get('weight'), 1)
+            self.assertEqual(entry.get('max_chars'), 400)
+            self.assertIsInstance(entry.get('min_stage'), int)
+            max_stage = entry.get('max_stage')
+            self.assertTrue(max_stage is None or isinstance(max_stage, int), entry['id'])
+            self.assertLessEqual(len(entry['content']), entry['max_chars'])
+            self.assertIn(entry['content'], self.doc, f'{entry["id"]} 文案与设计文档不一致')
+
     def test_utf8_without_bom(self):
         data = WORLDBOOK_PATH.read_bytes()
         self.assertFalse(data.startswith(b'\xef\xbb\xbf'))
         self.assertEqual(data.decode('utf-8')[:1], '{')
 
-    def test_topic_visibility_respects_scope_and_stage(self):
-        fixture = _wb([{
-            'id': 'example-topic', 'topic': True, 'scope': 'private',
-            'min_stage': 1, 'max_stage': 3, 'content': '谈资示例。',
-        }])
+    def test_new_topics_are_visible_in_their_stage_window(self):
         for stage in range(MAX_STAGE + 1):
-            self.assertEqual(bool(fixture.topics(stage=stage, scope='private')), 1 <= stage <= 3)
-            self.assertFalse(fixture.topics(stage=stage, scope='group'))
+            expected = {e['id'] for e in self.entries
+                        if e['min_stage'] <= stage
+                        and (e['max_stage'] is None or e['max_stage'] >= stage)}
+            got = {t['id'] for t in self.wb.topics(stage=stage, scope='private')}
+            self.assertTrue(expected <= got, f'stage={stage} 少了 {expected - got}')
+
+    def test_topic_pool_still_covers_every_stage(self):
+        for stage in range(MAX_STAGE + 1):
+            self.assertTrue(self.wb.topics(stage=stage, scope='private'), f'stage={stage} 没有谈资')
 
 
 if __name__ == '__main__':

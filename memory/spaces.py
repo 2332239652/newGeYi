@@ -84,6 +84,11 @@ def _switch(store, conn, session_key: str, space_id: str) -> str:
     store.set_setting(generation_key, generation + 1)
     conn.execute('DELETE FROM settings WHERE key IN (?,?)',
                  ('scene:' + session_key, 'scene.fail_until:' + session_key))
+    if str(previous or '').startswith('story:'):
+        # 离开一段剧情：留下篇章小结，回到日常后她还记得（见 story_recap.py）。
+        # 延迟导入避免与 story_recap 互相导入；mark_exit 自己吞异常，不会拦住退出。
+        from .story_recap import mark_exit
+        mark_exit(store, session_key, str(previous))
     return space_id
 
 

@@ -101,6 +101,39 @@ class PromptWithHistoryTest(unittest.TestCase):
         messages = self.rt.prompt_builder.build(make_msg('随便聊聊', seq=2), is_active=True)
         self.assertTrue(messages)
 
+    def test_group_worldbook_recent_keeps_speaker_and_paired_reply_metadata(self):
+        live = self.rt.live_context
+        live.append_user(make_msg('月白是谁呀？', seq=1, sender_id='alice', sender_name='甲'))
+        live.append_assistant(SESSION.as_text(), 1, '月白是白猫娘猎人。')
+        live.append_user(make_msg('今天买了饭', seq=2, sender_id='bob', sender_name='乙'))
+
+        alice_recent = self.rt.prompt_builder._recent_texts(
+            make_msg('她平时喜欢什么呀？', seq=3, sender_id='alice', sender_name='甲'))
+        self.assertEqual([row['role'] for row in alice_recent], ['user', 'assistant'])
+        self.assertEqual(alice_recent[0]['sender_id'], 'alice')
+        self.assertEqual(alice_recent[1]['reply_to_sender_id'], 'alice')
+        self.assertNotIn('今天买了饭', ' '.join(row['content'] for row in alice_recent))
+        self.assertEqual(live.snapshot(SESSION.as_text(), before_source_seq=2)[0]['source_seq'], 1)
+
+        bob_recent = self.rt.prompt_builder._recent_texts(
+            make_msg('她平时喜欢什么呀？', seq=3, sender_id='bob', sender_name='乙'))
+        self.assertEqual([row['role'] for row in bob_recent], ['user'])
+        self.assertNotIn('月白', ' '.join(row['content'] for row in bob_recent))
+
+        # 即使助手行紧挨着 Alice 的输入，只要 source_seq 不相等，也不是该输入的回复。
+        live.append_user(make_msg('新消息没有回复', seq=4, sender_id='alice', sender_name='甲'))
+        live.append_assistant(SESSION.as_text(), 5, '序号不同的助手行')
+        alice_later = self.rt.prompt_builder._recent_texts(
+            make_msg('她呢？', seq=6, sender_id='alice', sender_name='甲'))
+        self.assertNotIn('序号不同的助手行', ' '.join(row['content'] for row in alice_later))
+
+        # 助手来源用户行缺失时，前一位群友的消息也不能被假定为该助手的发问者。
+        live.append_user(make_msg('乙在聊自己的事', seq=7, sender_id='bob', sender_name='乙'))
+        live.append_assistant(SESSION.as_text(), 8, '来源消息缺失的助手回复')
+        bob_later = self.rt.prompt_builder._recent_texts(
+            make_msg('你说的是什么？', seq=9, sender_id='bob', sender_name='乙'))
+        self.assertNotIn('来源消息缺失的助手回复', ' '.join(row['content'] for row in bob_later))
+
 
 class ActiveInstructionLevelTest(unittest.TestCase):
     """主动搭话的三档强度（v2.8.9）：L0 严格 / L1 中性 / L2 软化。
@@ -155,7 +188,7 @@ class ActiveInstructionLevelTest(unittest.TestCase):
         )
         session_key = priv_session.as_text()
         self.rt.store.add_turn(session_key, 'user', '你好呀', uid, 'Tester')
-        self.rt.store.add_turn(session_key, 'assistant', '今天刚和角色甲一起喝了麦茶～')
+        self.rt.store.add_turn(session_key, 'assistant', '今天刚和月白一起喝了麦茶～')
         self.rt.store.add_turn(session_key, 'user', '哦？真的吗', uid, 'Tester')
         self.rt.store.add_turn(session_key, 'assistant', '嗯嗯，还在镇口聊了会儿呢！')
         priv_msg = IncomingMessage(
@@ -174,8 +207,8 @@ class ActiveInstructionLevelTest(unittest.TestCase):
         )
         self.rt.store.add_turn(session_key, 'user', priv_msg.text, uid, 'Tester')
         recent = builder._recent_texts(priv_msg, limit=6)
-        # 保留最近两轮 assistant 回复，保证隔一轮简短附和后追问代词仍能找到「角色甲」锚点
-        self.assertIn('今天刚和角色甲一起喝了麦茶～', recent)
+        # 保留最近两轮 assistant 回复，保证隔一轮简短附和后追问代词仍能找到「月白」锚点
+        self.assertIn('今天刚和月白一起喝了麦茶～', recent)
         self.assertIn('嗯嗯，还在镇口聊了会儿呢！', recent)
 
         set_story_mode(self.rt.store, session_key, uid, True)

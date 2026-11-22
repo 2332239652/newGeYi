@@ -420,7 +420,7 @@ class ExplicitKindOrderingTest(unittest.TestCase):
     """2026-11-18 骰主改口径：前后台路由分开，后台 kind 先在后天渠道之间转移。
 
     以前 `Provider.serves()` 里 'chat' 是通配，前台主力（p1）也算服务 scene/affection，
-    显式声明后台类型的渠道应优先于通配候选。
+    于是按 priority 一排，后台的 relay-bg-a(p7)、bg-deepseek(p8) 永远轮不到。
     现在**显式声明**了该 kind 的渠道排在前面，只靠通配才接的渠道当最后兜底。
     `serves()` 本身不动：后台渠道全挂时前台照样能顶上来。
     """

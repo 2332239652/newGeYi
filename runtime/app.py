@@ -29,14 +29,18 @@ from ..context.group_profile import GroupProfile
 from ..context.images import ImageContext
 from ..context.prompt_builder import PromptBuilder
 from ..context.scene import SceneKeeper
+from ..memory.story_recap import StoryRecapKeeper
+from .image_service import ImageService
+from .narrator import NarratorService
 from ..memory.curator import MemoryCurator
 from ..memory.repository import MemoryRepository
 from ..memory.spaces import current_space, ensure_space, snapshot_space
 from ..memory.worldbook import WorldbookService, is_story_mode
 from ..models import IncomingMessage, ModelRequest, SessionKey
-from ..presentation.renderer import Renderer, is_silent_reply, op_codes_to_plain
-from ..providers.llm_gateway import LLMGateway
+from ..presentation.renderer import Renderer, detect_meta_leak, is_silent_reply, op_codes_to_plain
+from ..providers.llm_gateway import RoutingLLMGateway
 from ..relationship.service import RelationshipService
+from ..relationship.stages import DAILY_TOPIC_HEADING
 from ..relationship.stages import audit_overstep
 from ..routing import group_other_ai
 from ..routing.attention import AttentionGate
@@ -138,12 +142,14 @@ class Runtime:
         # 群档案：按群人数算每日额度（防被拉进小群刷爆）
         self.group_profile = GroupProfile(self.store, self.config)
         self.attention.group_profile = self.group_profile   # 闸门也要看本群额度
-        self.gateway = LLMGateway(self.store, self.config)
+        self.gateway = RoutingLLMGateway(self.store, self.config)
         self.gateway.set_notify(self._notify_owner)
         # 自动记忆：攒批提炼，跑在自己的后台线程里（不占用回复的会话队列）
         self.curator = MemoryCurator(self.config, self.store, self.gateway)
         # 工作记忆：状态纸条（超出原文窗口那一段的「正在发生」），同样是后台线程
         self.scene = SceneKeeper(self.config, self.store, self.gateway)
+        # 篇章小结：离开剧情后把这段经历整理成日常聊天里想得起来的小结（后台线程）
+        self.story_recap = StoryRecapKeeper(self.config, self.store, self.gateway)
         self.live_context = LiveContextStore()
         # 图片理解：记住最近收到的图，回复时按需下载并内联成 base64
         self.images = ImageContext(self.config)
@@ -173,6 +179,12 @@ class Runtime:
         self.commands = CommandRouter(self)
         self.router = MessageRouter(self)
         self.scheduler = SessionScheduler(self)
+        # 旁白（沉浸篇章的 GM）：任务走上面的串行调度器，用前台模型组（kind='narrator'）
+        self.narrator = NarratorService(self)
+        # 歌伊生图（imagegen/）：用户指令 + 主动私聊配图，自带小线程池，不占聊天调度的 worker
+        self.image_service = ImageService(self)
+        # 私聊主动搭话（心动及以上偶尔主动找人、升段事件半小时后的第一次尝试）：启动时按开关创建并拉起线程
+        self.private_active = None
         self.private_turns = PrivateTurnCoordinator(self, self._flush_private_turn)
         self._poke_counts: dict[str, tuple[int, float]] = {}
         self._poke_back_at: dict[str, float] = {}
@@ -334,6 +346,14 @@ class Runtime:
             self.scene.start()
         except Exception:  # noqa: BLE001
             logger.exception('启动状态纸条线程失败')
+        try:
+            self.story_recap.start()
+        except Exception:  # noqa: BLE001
+            logger.exception('启动篇章小结线程失败')
+        try:
+            self.start_private_active()
+        except Exception:  # noqa: BLE001
+            logger.exception('启动私聊主动搭话线程失败')
         # 跨插件消息感知钩子（捕获骰娘/运势/签到等其他插件输出，避免歌伊上下文理解脱节）
         try:
             self.cross_plugin_observer = install_cross_plugin_observer(self)
@@ -352,6 +372,23 @@ class Runtime:
             pass
         try:
             self.scene.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.story_recap.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.narrator.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.image_service.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self.private_active is not None:
+                self.private_active.stop()
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -407,6 +444,42 @@ class Runtime:
         except Exception:  # noqa: BLE001
             pass
         logger.info('%s%s', prefix, text)
+
+    def make_proactive_event(self, bot_hash: str = ''):
+        """造一个能往私聊发消息的事件，**不依赖任何收到的消息**；造不出来返回 None。
+
+        私聊主动搭话要给「很久没说话的人」发消息，那时手里没有对方的消息事件
+        （重载/重启后缓存清空，3 天才发一次的人几乎一定不在缓存里），
+        所以和 `_notify_owner` 一样用伪造的 SDK 事件发送。
+        给定 bot_hash 时只用那个账号（找不到且有多个账号就不发，宁可不发也不换号发）。
+        """
+        if self.proc is None:
+            return None
+        bot_info_dict = getattr(self.proc, 'Proc_data', {}).get('bot_info_dict', {})
+        if not bot_info_dict:
+            return None
+        bot_info = bot_info_dict.get(bot_hash) if bot_hash else None
+        if bot_info is None:
+            if bot_hash and len(bot_info_dict) > 1:
+                return None
+            bot_info = next(iter(bot_info_dict.values()))
+        try:
+            import OlivOS  # noqa: PLC0415 - 仅主动发送时才需要
+            return OlivOS.API.Event(
+                OlivOS.contentAPI.fake_sdk_event(bot_info=bot_info, fakename=plugin_config.NAMESPACE),
+                self.proc.log)
+        except Exception:  # noqa: BLE001
+            logger.exception('造主动发送事件失败')
+            return None
+
+    def start_private_active(self) -> None:
+        """按 private_active_enabled 创建并启动主动私聊服务（幂等；开关关着什么都不做）。"""
+        if not self.config.get('private_active_enabled', False):
+            return
+        if self.private_active is None:
+            from ..routing.private_active import PrivateActiveService  # noqa: PLC0415 - 避免循环导入
+            self.private_active = PrivateActiveService(self, self.config)
+        self.private_active.start()
 
     def _notify_owner(self, text: str) -> bool:
         """私聊通知骰主（渠道全挂、自我保护静默等运维事件）。返回是否真的发出去了。
@@ -473,6 +546,8 @@ class Runtime:
             else:
                 logger.info('私聊陪聊回合被闸门拦截（%s）| %s', why, session_key[-16:])
             return
+        if len(messages) > 1:
+            msg = replace(msg, received_at=min(item.received_at for item in messages))
         if not self.scheduler.submit(msg, kind='passive'):
             logger.warning('私聊陪聊回合未能进入队列 | %s', session_key[-16:])
             return
@@ -594,6 +669,7 @@ class Runtime:
             return self._arrival_seq
 
     def handle_message(self, event, Proc) -> None:
+        received_at = time.time()
         try:
             raw = str(getattr(event.data, 'message', '') or '')
             if not raw.strip():
@@ -612,7 +688,7 @@ class Runtime:
             sender_name = aliases.display(self.store, sender_id, sender_name)
             session = self._session_key(event, is_group)
             # @码 → @名字：少数协议端不带 name=，这时至少把「@她自己」说成 @你，
-            # 别让模型看到一串数字（2026-11-04：她学会了写【@2309394954】）。
+            # 别让模型看到一串数字（2026-11-04：她学会了写【@1732011974】）。
             try:
                 self_id = str((getattr(event, 'base_info', None) or {}).get('self_id', '') or '')
             except Exception:  # noqa: BLE001 - base_info 结构变了就当没有
@@ -634,6 +710,7 @@ class Runtime:
                 proc=Proc,
                 arrival_seq=self._next_arrival_seq(),
                 sender_is_bot=self._is_bot_sender(sender_id, sender),
+                received_at=received_at,
             )
             # 群聊「其他 AI」防互触发：按本群档位决定是否整条丢弃——必须在命令、
             # 上下文、记忆缓冲之前，否则它的指令会被当命令、它的话会被记进记忆。
@@ -788,24 +865,24 @@ class Runtime:
 
     # ==================== 生成任务 ====================
     def _ask(self, msg: IncomingMessage, kind: str, level: int, cfg: dict):
-        """拼上下文 + 调一次模型。返回 (result, text)；失败返回 (None, '')。
+        """拼上下文 + 调一次模型。返回 (result, text, include_topic)；失败时 result 为 None。
 
         `level` 只对主动搭话有意义（0 严格 / 1 中性 / 2 软化），被动回复恒为 0。
         """
         if not self._message_space_current(msg):
-            return None, ''
+            return None, '', False
         try:
             messages = self.prompt_builder.build(
                 msg, is_active=(kind == 'active'), active_level=level)
         except Exception:  # noqa: BLE001 - 拼上下文失败只该丢这一条，不该让会话队列陪葬
             logger.exception('拼 prompt 失败（kind=%s, level=%s）| %s',
                              kind, level, msg.session.as_text()[-16:])
-            return None, ''
+            return None, '', False
         # 兜底值要和 config.DEFAULT_CONFIG 保持一致：写小了会在配置缺键时
         # 悄悄退回小额度，而空回复的锅会记到模型头上（实测踩过）。
         req = ModelRequest(
             messages=messages,
-            model=cfg.get('fast_model', plugin_config.DEFAULT_CONFIG['fast_model']),
+            model=cfg.get('fast_model', 'gemini-3.8-flash-medium'),
             temperature=float(cfg.get('fast_temperature', 0.7)),
             max_tokens=int(cfg.get('fast_max_tokens', 8192)),
         )
@@ -817,8 +894,11 @@ class Runtime:
         except Exception:  # noqa: BLE001
             logger.exception('网关调用抛异常（kind=%s, level=%s）| %s',
                              kind, level, msg.session.as_text()[-16:])
-            return None, ''
-        return result, (result.text or '')
+            return None, '', False
+        include_topic = any(
+            item.get('role') == 'system' and DAILY_TOPIC_HEADING in str(item.get('content', ''))
+            for item in messages)
+        return result, (result.text or ''), include_topic
 
     def _active_cycle(self, msg: IncomingMessage, kind: str, cfg: dict):
         """主动搭话的一个周期：逐级加强，最多试 `active_burst_max_attempts` 次。
@@ -850,7 +930,7 @@ class Runtime:
             if not allowed:
                 logger.warning('本群额度已满，本轮升级中断：%s %s', session[-12:], why)
                 break
-            result, text = self._ask(msg, kind, level, cfg)
+            result, text, _ = self._ask(msg, kind, level, cfg)
             if result is None or not result.ok:
                 if result is not None:
                     logger.warning('LLM error %s for %s（kind=%s, L%s）',
@@ -897,10 +977,84 @@ class Runtime:
         except Exception:  # noqa: BLE001 - 记账失败不该挡住回复
             logger.exception('记录私聊用户轮失败')
 
+    def _retry_if_meta_leak(self, msg: IncomingMessage, kind: str, cfg: dict, level: int, result, text: str):
+        """模型把思考过程/规则复述当成回复发出来（见 renderer.detect_meta_leak）→ 带「只输出台词」的提示重问一次。
+
+        返回 `(result, text, include_topic)` 表示换用重问的版本；None 表示保持原输出
+        （没漏 / 开关关着 / 额度不够 / 重问失败 / 重问仍漏——最后一种由渲染层取最后一段台词，取不出来才整条不发）。
+        思考泄露是偶发的（线上约 1~3%），重问几乎都能拿到干净的版本；以前只会整条丢弃（用户看到她「突然不说话」）
+        或者把半截思考过程发出去。
+        """
+        try:
+            if not cfg.get('meta_leak_guard_enabled', True):
+                return None
+            reason = detect_meta_leak(text)
+            session = msg.session.as_text()
+            if not reason:
+                return None
+            logger.warning('检测到思考泄露（%s | 模型=%s | kind=%s）%s：%r', reason, getattr(result, 'model', ''), kind,
+                           '，重问一次' if cfg.get('leak_retry_enabled', True) else '，重问已关闭',
+                           (text or '').strip()[:100])
+            if not cfg.get('leak_retry_enabled', True):
+                return None
+            allowed, why = self.group_profile.allow(session)
+            if not allowed:
+                logger.warning('本群额度已满，思考泄露不重问：%s %s', session[-12:], why)
+                return None
+            self.prompt_builder.leak_hint[session] = True
+            try:
+                result2, text2, include_topic = self._ask(msg, kind, level, cfg)
+            finally:
+                self.prompt_builder.leak_hint.pop(session, None)
+            if result2 is None or not result2.ok or not (text2 or '').strip() or is_silent_reply(text2):
+                logger.warning('思考泄露重问没有可用结果，沿用原输出交给渲染层 | %s', session[-16:])
+                return None
+            again = detect_meta_leak(text2)
+            logger.info('思考泄露重问%s | %s', '仍然泄露' if again else '成功', session[-16:])
+            if again:
+                return None
+            return result2, text2, include_topic
+        except Exception:  # noqa: BLE001
+            logger.exception('思考泄露重问失败，沿用原输出')
+            return None
+
+    def _retry_if_dropped(self, msg: IncomingMessage, kind: str, cfg: dict, level: int, result, text: str):
+        """渲染层把整条输出丢了（写稿备忘/英文推理/审计命中/清洗后为空）→ 带「只输出台词」的提示重问一次。
+
+        线上 11-21~11-22 两天就有 18 次「渲染层判定整条不发」，用户看到的是她突然不说话。这类也是模型偶发的，
+        重问几乎都能拿到干净的版本。返回 `(result, text, include_topic, rendered)`；None = 不重问或重问仍被丢（继续丢）。
+        """
+        try:
+            if not cfg.get('meta_leak_guard_enabled', True) or not cfg.get('leak_retry_enabled', True):
+                return None
+            if not (text or '').strip():
+                return None
+            session = msg.session.as_text()
+            allowed, why = self.group_profile.allow(session)
+            if not allowed:
+                return None
+            logger.warning('渲染层丢弃了整条输出，重问一次（模型=%s | kind=%s）| %s | %r',
+                           getattr(result, 'model', ''), kind, session[-16:], text.strip()[:80])
+            self.prompt_builder.leak_hint[session] = True
+            try:
+                result2, text2, include_topic = self._ask(msg, kind, level, cfg)
+            finally:
+                self.prompt_builder.leak_hint.pop(session, None)
+            if result2 is None or not result2.ok or not (text2 or '').strip() or is_silent_reply(text2):
+                return None
+            rendered2 = self.renderer.render(text2, msg)
+            logger.info('丢弃后重问%s | %s', '仍被丢弃' if rendered2 is None else '成功', session[-16:])
+            if rendered2 is None:
+                return None
+            return result2, text2, include_topic, rendered2
+        except Exception:  # noqa: BLE001
+            logger.exception('丢弃后重问失败，继续丢弃')
+            return None
+
     def _retry_if_overstep(self, msg: IncomingMessage, kind: str, cfg: dict, rendered, result):
         """回复比当前关系阶段亲密得多 → 带"重写要求"再问一次。
 
-        返回 (result, text, rendered) 表示换用重写后的版本；None 表示保持原回复
+        返回 (result, text, rendered, include_topic) 表示换用重写后的版本；None 表示保持原回复
         （没越界 / 重写也失败 / 重写后仍越界——这种情况只记日志，不拦截，
         拦了就是"她不回话"，比多说一句亲昵的话更糟）。
         """
@@ -917,7 +1071,7 @@ class Runtime:
             logger.warning('私聊回复越界（阶段 %s，命中「%s」），要求重写 | %s', stage, hit, session[-16:])
             self.prompt_builder.overstep_hint[session] = hit
             try:
-                result2, text2 = self._ask(msg, kind, 0, cfg)
+                result2, text2, include_topic = self._ask(msg, kind, 0, cfg)
             finally:
                 self.prompt_builder.overstep_hint.pop(session, None)
             if result2 is None or not result2.ok or not (text2 or '').strip() or is_silent_reply(text2):
@@ -928,12 +1082,16 @@ class Runtime:
             if audit_overstep(op_codes_to_plain(rendered2.text), stage):
                 logger.warning('重写后仍然越界，保留原回复 | %s', session[-16:])
                 return None
-            return result2, text2, rendered2
+            return result2, text2, rendered2, include_topic
         except Exception:  # noqa: BLE001
             logger.exception('越界重写失败，保留原回复')
             return None
 
     def process_job(self, msg: IncomingMessage, kind: str) -> None:
+        if kind == 'narrator':
+            # 旁白任务（导演指令）：不走歌伊的回复流程，不写对话记录和记忆缓冲；空间核对在里面做
+            self.narrator.process(msg)
+            return
         if not self._message_space_current(msg):
             logger.info('空间或代际已更新，丢弃排队任务 | %s', msg.session.as_text()[-16:])
             return
@@ -978,12 +1136,13 @@ class Runtime:
         # 主动搭话的去留已经在路由层由打分闸门决定了（见 routing/attention.py），
         # 这里只按升级计划逐级尝试；被动回复照旧一次。
         spoken_level = 0
+        include_topic = False
         if is_active:
             result, text, spoken_level = self._active_cycle(msg, kind, cfg)
             if result is None:
                 return
         else:
-            result, text = self._ask(msg, kind, 0, cfg)
+            result, text, include_topic = self._ask(msg, kind, 0, cfg)
             if result is None:
                 return
             if not result.ok:
@@ -993,7 +1152,7 @@ class Runtime:
             if not (text or '').strip():
                 # 空内容要显式记一笔。以前这里走的是「render 返回 None → 静默 return」，
                 # 没日志没回复，排查时看起来就像「她根本没反应」。
-                # 某些多模态模型的思考输出会占用
+                # 实测（2026-09 relay + dsv4.1-flash）：思考模式关不掉，思维链会吃光
                 # max_tokens，**11 次调用有 6 次返回空 content**——额度给小了尤其严重。
                 logger.warning(
                     '模型返回空内容（思考链吃光 max_tokens=%s？）session=%s kind=%s',
@@ -1007,7 +1166,16 @@ class Runtime:
                 logger.warning('被动回复被模型判定为静默（有人叫她却不答）| %s | %r',
                                msg.session.as_text()[-16:], text.strip()[:60])
             return
+        # 思考泄露（模型把规则复述/分析当成回复）：先重问一次；重问也漏，渲染层再取最后一段台词
+        leak_retry = self._retry_if_meta_leak(msg, kind, cfg, spoken_level, result, text)
+        if leak_retry is not None:
+            result, text, include_topic = leak_retry
         rendered = self.renderer.render(text, msg)
+        if rendered is None and leak_retry is None and not detect_meta_leak(text):
+            # 渲染层丢了整条输出（写稿备忘/英文推理/审计命中…）：同样重问一次，而不是让她突然不说话
+            dropped_retry = self._retry_if_dropped(msg, kind, cfg, spoken_level, result, text)
+            if dropped_retry is not None:
+                result, text, include_topic, rendered = dropped_retry
         if rendered is None:
             logger.warning('渲染层判定整条不发（审计命中或正文被清空）| %s | %r',
                            msg.session.as_text()[-16:], (text or '')[:80])
@@ -1016,7 +1184,7 @@ class Runtime:
         if not msg.is_group and not is_active and rendered.text:
             retried = self._retry_if_overstep(msg, kind, cfg, rendered, result)
             if retried is not None:
-                result, text, rendered = retried
+                result, text, rendered, include_topic = retried
         if not self._message_space_current(msg):
             logger.info('生成期间空间或代际已更新，丢弃旧结果 | %s', session_key[-16:])
             return
@@ -1054,13 +1222,14 @@ class Runtime:
         delivery = self.reply(msg, rendered.text)
         if not delivery.accepted:
             return
+        delivered_at = time.time()
         # 回复真的发出去了，才提交这一轮 prompt 里一次性用掉的关系状态
         # （stage_up_cue / event_turns / 轻度越界提示）。放在这里而不是拼 prompt 时，
         # 是因为重试、空回复、发送失败都不该白吃掉「刚升级」的演出和事件轮次。
         commit_prompt_effects = getattr(self.relationship, 'commit_prompt_effects', None)
-        if callable(commit_prompt_effects):
+        if not msg.is_group and callable(commit_prompt_effects):
             try:
-                commit_prompt_effects(msg, now=interaction_at)
+                commit_prompt_effects(msg, now=interaction_at, include_topic=include_topic)
             except Exception:  # noqa: BLE001 - 记账失败不能影响已经发出去的回复
                 logger.exception('提交关系状态失败')
         # 发送完成后短事务复核代际并提交证据，遗忘不会夹在检查与落库之间。
@@ -1086,7 +1255,8 @@ class Runtime:
         if not msg.is_group:
             try:
                 self.relationship.after_reply(
-                    msg, plain_reply, history=relationship_history, now=interaction_at)
+                    msg, plain_reply, history=relationship_history, now=interaction_at,
+                    delivered_at=delivered_at)
             except Exception:  # noqa: BLE001 - 评审再出事也不能影响聊天
                 logger.exception('触发关系评审失败')
         # 遥测上报：记录一条已发出的文本回复（无论是否配音），点亮控制台触发率

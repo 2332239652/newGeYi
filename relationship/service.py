@@ -4,6 +4,7 @@
 对外只有这些入口（都不会抛异常，出错一律退化为"系统不存在"）：
 
 - `stage_for(msg)`        世界书/记忆用：当前该按哪个阶段放行内容（None = 不设限）
+- `group_familiar_with(msg)` 群聊用：当前发言人能否使用好友式语气
 - `block_for(msg)`        PromptBuilder 用：【此刻你与对方的关系】块
 - `memory_policy(msg)`    记忆召回用：互通记忆/事实条数的阶段限制
 - `after_reply(msg, text)` 回复发出后异步评审并应用（不增加回复延迟）
@@ -16,19 +17,23 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+from ..memory.immersion import is_immersion
 from ..memory.worldbook import WorldbookService, _STOP_BIGRAMS, tokenize
-from ..models import IncomingMessage, ModelRequest
+from ..models import IncomingMessage, ModelRequest, SessionKey
+from ..routing.group_other_ai import QQ_RE
 from ..runtime import sponsors
 from ..storage.database import SQLiteStore, text_similarity
 from .judge import build_judge_messages, parse_verdict
 from .stages import (EVENTS, FACT_LIMIT_BY_STAGE, FEELINGS, MAX_STAGE, MILESTONES,
-                     STAGE_NAMES, STAGE_UP_CUES, STAGE_UP_HINTS, build_relation_block)
-from .state import (Outcome, Relation, allowed_advance, apply_delta, apply_presence,
+                     STAGE_NAMES, STAGE_UP_CUES, STAGE_UP_HINTS, THUNDER_EVENT,
+                     build_relation_block, thunder_disclosure_excerpt)
+from .state import (BAD_TAGS, Outcome, Relation, allowed_advance, apply_delta, apply_presence,
                     complete_event, day_key, is_narration_hijack, is_repeat, is_trivial,
                     params_from_config, set_stage)
 
@@ -37,6 +42,7 @@ logger = logging.getLogger('newGeYi.relationship')
 MOOD_HOURS = 6
 TOPIC_TURNS_PER_DAY = 2
 TOPIC_TOLD_KEEP = 40
+_EVENT_BLOCKED_TAGS = BAD_TAGS | {'overstep', 'judge_fail'}
 # 刚升级后，"关系"指令里的那句关系提示保留多久（之后自然不再出现，不写数据库）。
 STAGE_UP_HINT_SECONDS = 24 * 3600
 
@@ -69,6 +75,15 @@ MILD_REACTION = (
     '可以脸红、往后退半步、把话岔开，或者装作没听懂带过去。'
     '别生气、别说教、也别把「我们现在只是……」挂在嘴边——轻轻挡一下就好，不记账。'
 )
+
+
+def _thunder_before_messages(rel: Relation, messages, fallback_at: float) -> float:
+    if not rel.thunder_pending:
+        return 0.0
+    disclosed_at = float(rel.flags.get('event_F_disclosed_at') or 0)
+    if disclosed_at and all((item.received_at or fallback_at) > disclosed_at for item in messages):
+        return disclosed_at
+    return 0.0
 
 
 def _topic_mentioned(topic_text: str, reply_text: str) -> bool:
@@ -123,6 +138,20 @@ class RelationshipService:
         return (self.enabled() and not msg.is_group and not getattr(msg, 'sender_is_bot', False)
                 and bool(msg.sender_id) and not self.is_exempt(msg.sender_id))
 
+    def immersion_for(self, msg: IncomingMessage) -> bool:
+        """这条消息所在的是不是沉浸篇章（只看私聊；空间以消息冻结的为准）。
+
+        关系系统对沉浸篇章的处理见 docs/IMMERSION_MODE.md：尺度继承阶段、好感折算结算、
+        羁绊事件与每日谈资暂停。`immersion_enabled` 关掉时，设定卡还在但篇章按普通剧情处理。
+        """
+        try:
+            if msg.is_group or not self.config.get('immersion_enabled', True):
+                return False
+            return is_immersion(self.store, msg.session.as_text(),
+                                getattr(msg, 'memory_space_id', '') or None)
+        except Exception:  # noqa: BLE001 - 判不出来就当日常，走原有逻辑
+            return False
+
     def stage_for(self, msg: IncomingMessage) -> int | None:
         """世界书门槛用的阶段。群聊 / 功能关闭 → None（按阶段 0 过滤）；主人 → 最高阶段。"""
         try:
@@ -136,6 +165,42 @@ class RelationshipService:
         except Exception:  # noqa: BLE001
             logger.exception('读取关系阶段失败')
             return None
+
+    def group_familiar_with(self, msg: IncomingMessage) -> bool:
+        """只判断当前群发言人是否适用好友式语气。"""
+        if not msg.is_group or not self.enabled() or getattr(msg, 'sender_is_bot', False):
+            return False
+        uid = str(msg.sender_id or '')
+        session = msg.session
+        # Runtime 会给缺失的平台和协议填默认值，这里需要事件明确提供身份。
+        event = getattr(msg, 'event', None)
+        platform = getattr(event, 'platform', None)
+        if (session.session_type != 'group' or session.platform != 'qq'
+                or not isinstance(platform, dict) or platform.get('platform') != 'qq'
+                or session.sdk in ('', '-') or platform.get('sdk') != session.sdk
+                or session.bot_hash in ('', '-', 'default') or not QQ_RE.fullmatch(uid)
+                or str(getattr(getattr(event, 'data', None), 'user_id', '') or '') != uid):
+            return False
+        private_key = SessionKey(session.bot_hash, session.platform, session.sdk, 'private',
+                                 target_id=uid).as_text()
+        try:
+            if self.is_exempt(uid):
+                return False
+            # 关系行没有平台字段。只核验同一接入下的私聊发言记录存在性，
+            # 发现同号的异平台或无法确认平台的历史时不给群聊继承。
+            row = self.store._conn().execute(
+                "SELECT 1 FROM user_relationship AS r WHERE r.user_id=? AND r.stage BETWEEN 4 AND ? "
+                "AND EXISTS (SELECT 1 FROM turns WHERE session_key=? AND role='user' AND sender_id=r.user_id) "
+                "AND NOT EXISTS (SELECT 1 FROM turns WHERE role='user' AND sender_id=r.user_id "
+                "AND ((session_key GLOB '*:private:*' "
+                "AND substr(session_key, instr(session_key, ':') + 1, 3) <> 'qq:') "
+                "OR session_key GLOB '*|private|*' OR session_key GLOB '*|private'))",
+                (uid, MAX_STAGE, private_key),
+            ).fetchone()
+            return row is not None
+        except Exception:  # noqa: BLE001 - 身份或关系读不到时沿用普通群聊语气
+            logger.exception('读取群聊熟悉感失败')
+            return False
 
     # ==================== 持久化 ====================
     def _lock_for(self, uid: str) -> threading.Lock:
@@ -190,6 +255,21 @@ class RelationshipService:
         return [dict(zip(keys, r)) for r in rows]
 
     # ==================== prompt 注入 ====================
+    def pending_thunder_for(self, msg: IncomingMessage) -> bool:
+        try:
+            return self.active_for(msg) and self.load(msg.sender_id).thunder_pending
+        except Exception:  # noqa: BLE001 - 关系查询失败时沿用一般提示
+            logger.exception('读取雷声事件状态失败')
+            return False
+
+    def thunder_disclosed_before(self, msg: IncomingMessage, messages) -> bool:
+        try:
+            return self.active_for(msg) and bool(
+                _thunder_before_messages(self.load(msg.sender_id), messages, time.time()))
+        except Exception:  # noqa: BLE001 - 读取失败时沿用普通私聊路由
+            logger.exception('读取雷声事件披露状态失败')
+            return False
+
     def block_for(self, msg: IncomingMessage, consume: bool = True) -> str:
         """生成【此刻你与对方的关系】块。
 
@@ -199,7 +279,7 @@ class RelationshipService:
         """
         if not self.active_for(msg):
             return ''
-        if not consume:
+        if not consume or self.immersion_for(msg):
             return self.preview_block_for(msg)
         try:
             now = time.time()
@@ -219,7 +299,7 @@ class RelationshipService:
                     stage_up = STAGE_UP_CUES[cue_stage]
                     rel.flags.pop('stage_up_cue', None)
                     dirty = True
-                if stage_up:
+                if stage_up or rel.thunder_pending:
                     topic, changed = '', False
                 elif rel.flags.get('topic_spoken'):
                     # 今天这条已经讲过了：即使 date 变了也不再抽（同一天内讲过就是讲过）
@@ -228,7 +308,8 @@ class RelationshipService:
                     topic, changed = self._topic_for(rel, now)
                 if dirty or changed:
                     self.save(rel)
-            block = build_relation_block(rel.stage, mood, event, topic, stage_up)
+            block = build_relation_block(rel.stage, mood, event, topic, stage_up,
+                                         thunder_disclosed=bool(rel.flags.get('event_F_disclosure')))
             # 上一轮对方有点太亲近（轻微越界）：这一轮让她有点小反应，读一次就消掉
             note = self._take_mild_note(msg, now)
             return (block + '\n' + note).strip() if note else block
@@ -236,7 +317,7 @@ class RelationshipService:
             logger.exception('生成关系块失败')
             return ''
 
-    def preview_block_for(self, msg: IncomingMessage) -> str:
+    def preview_block_for(self, msg: IncomingMessage, *, include_topic: bool = True) -> str:
         """只读预览版 block_for：不产生任何数据库写入或状态变更。
 
         预览也不**抽**当天的谈资：抽签本身会写一条「今日谈资」记录，
@@ -247,6 +328,13 @@ class RelationshipService:
             return ''
         try:
             now = time.time()
+            if self.immersion_for(msg):
+                # 沉浸篇章：只给「阶段尺度」，不演事件/谈资/升阶，也不带轻微越界的小反应
+                # （沉浸里超前不扣分，歌伊靠关系块里的转场指引自己处理）。
+                with self._lock_for(msg.sender_id), self.store.transaction():
+                    rel = self.load(msg.sender_id)
+                    mood = rel.mood if rel.mood_until > now else ''
+                return build_relation_block(rel.stage, mood, immersion=True)
             with self._lock_for(msg.sender_id), self.store.transaction():
                 rel = self.load(msg.sender_id)
                 mood = rel.mood if rel.mood_until > now else ''
@@ -256,7 +344,7 @@ class RelationshipService:
                 cue_stage = int(rel.flags.get('stage_up_cue') or 0)
                 if 0 < cue_stage <= MAX_STAGE:
                     stage_up = STAGE_UP_CUES[cue_stage]
-                if stage_up:
+                if stage_up or rel.thunder_pending or not include_topic:
                     topic = ''
                 elif rel.flags.get('topic_day') == day_key(now):
                     # 当天已抽过：走同一套判定（讲过 / 轮次用尽都返回空）
@@ -266,7 +354,8 @@ class RelationshipService:
                 else:
                     # 今天还没抽过：只算候选，不写库（真抽签留给 commit_prompt_effects）
                     topic = self._peek_topic(rel, now)
-            block = build_relation_block(rel.stage, mood, event, topic, stage_up)
+            block = build_relation_block(rel.stage, mood, event, topic, stage_up,
+                                         thunder_disclosed=bool(rel.flags.get('event_F_disclosure')))
             note = self._peek_mild_note(msg, now)
             return (block + '\n' + note).strip() if note else block
         except Exception:  # noqa: BLE001
@@ -293,7 +382,8 @@ class RelationshipService:
             f'{rel.user_id}{day}{t["id"]}'.encode('utf-8')).hexdigest())
         return (pick['content'] or '')[:240]
 
-    def commit_prompt_effects(self, msg: IncomingMessage, now: float | None = None) -> None:
+    def commit_prompt_effects(self, msg: IncomingMessage, now: float | None = None,
+                              *, include_topic: bool = True) -> None:
         """回复成功发出后，才真正消费这一轮 prompt 里一次性用掉的关系状态。
 
         与 `block_for(consume=True)` 等价的那部分写入，但没有"每轮必加"的副作用：
@@ -307,20 +397,24 @@ class RelationshipService:
             return
         if not msg.sender_id:
             return
+        if self.immersion_for(msg):
+            # 沉浸篇章这一轮的 prompt 里没有事件/谈资/升阶演出，也就没有要消费的一次性状态
+            return
         now = time.time() if now is None else float(now)
         try:
             with self._lock_for(msg.sender_id), self.store.transaction():
                 rel = self.load(msg.sender_id)
                 changed = False
+                include_topic = include_topic and not rel.thunder_pending
                 cue = int(rel.flags.get('stage_up_cue') or 0)
                 # 谈资放进 prompt 算一轮：读操作不计数，这里补记（否则「今天最多提三轮」永不生效）
                 topic_shown = bool(
-                    not cue and rel.flags.get('topic_text')
+                    include_topic and not cue and rel.flags.get('topic_text')
                     and not rel.flags.get('topic_spoken')
                     and int(rel.flags.get('topic_n') or 0) < TOPIC_TURNS_PER_DAY)
                 # 今天还没抽谈资、而这一轮 prompt 里又没有升级演出 → 现在真的抽一条
                 # （抽签要落库，只读的 preview 里只能算候选）
-                if not cue and rel.flags.get('topic_day') != day_key(now):
+                if include_topic and not cue and rel.flags.get('topic_day') != day_key(now):
                     self._topic_for(rel, now)
                     changed = True
                     topic_shown = True
@@ -454,9 +548,26 @@ class RelationshipService:
 
     # ==================== 回复后评审 ====================
     def after_reply(self, msg: IncomingMessage, reply_text: str, *, history=None,
-                    now: float | None = None) -> None:
+                    now: float | None = None, delivered_at: float | None = None) -> None:
         if not self.active_for(msg):
             return
+        uid = str(msg.sender_id)
+        delivered_at = time.time() if delivered_at is None else delivered_at
+        interaction_at = delivered_at if now is None else now
+        immersion = self.immersion_for(msg)
+        with self._lock_for(uid), self.store.transaction():
+            generation = self.store.forget_generation('relationship', uid)
+            rel = self.load(uid)
+            sources = msg.coalesced_messages or (msg,)
+            thunder_disclosed_at = _thunder_before_messages(rel, sources, interaction_at)
+            if not immersion and rel.thunder_pending and not rel.flags.get('event_F_disclosed_at'):   # 沉浸篇章里事件暂停
+                excerpt = thunder_disclosure_excerpt(reply_text)
+                if excerpt:
+                    # 记录实际送达的披露。当前用户消息在它之前，不能作为回应。
+                    rel.flags['event_F_disclosure'] = excerpt
+                    rel.flags['event_F_disclosed_at'] = delivered_at
+                    rel.flags['event_F_response_turns'] = 0
+                    self.save(rel)
         if history is None:
             # 兼容旧调用：仅在入队时识别并移除已提交的当前轮，worker 永不读取最新历史。
             history = self.store.recent_turns(msg.session.as_text(), limit=10)
@@ -466,12 +577,13 @@ class RelationshipService:
                     and history[-1].get('content') == reply_text):
                 history = history[:-2]
         job = {
-            'uid': str(msg.sender_id), 'name': str(msg.sender_name or '对方'),
+            'uid': uid, 'name': str(msg.sender_name or '对方'),
             'session_key': msg.session.as_text(), 'user_text': str(msg.text or ''),
             'reply_text': str(reply_text or ''),
             'history': tuple(dict(turn) for turn in history),
-            'now': time.time() if now is None else now,
-            'generation': self.store.forget_generation('relationship', str(msg.sender_id)),
+            'now': interaction_at, 'generation': generation,
+            'thunder_disclosed_at': thunder_disclosed_at,
+            'immersion': immersion,
         }
         try:
             self._pool.submit(self._run_job, job)
@@ -486,11 +598,23 @@ class RelationshipService:
 
     def process_interaction(self, uid: str, name: str, session_key: str, user_text: str,
                             reply_text: str, now: float | None = None, judge=None,
-                            generation: int | None = None, history=None) -> dict:
-        """处理一轮互动；history 为本轮之前的冻结历史，judge 可注入测试。"""
+                            generation: int | None = None, history=None,
+                            thunder_disclosed_at: float = 0.0, immersion: bool = False) -> dict:
+        """处理一轮互动；history 为本轮之前的冻结历史，judge 可注入测试。
+
+        `immersion=True`（沉浸篇章）与日常的差别，全部集中在这个函数里：
+          * 括号旁白不算「劫持」——玩家本来就在描写自己角色的行动；
+          * 评审提示多一段沉浸校准（judge.py）；
+          * 加分按 `immersion_affection_scale` 折算（日上限、递减、标签上限照旧）；
+          * 超前不扣分也不加分（日常是 -1）；真正恶劣的 lie/rude 照扣；
+          * 羁绊事件与每日谈资暂停（它们是教会场景的固定演出，会和玩家自设剧情打架）；
+          * `immersion_affection_enabled` 关掉时整轮不评审、不结算。
+        """
         now = time.time() if now is None else now
         p = self.params()
         shadow = self.shadow()
+        imm_scoring = immersion and bool(self.config.get('immersion_affection_enabled', True))
+        imm_scale = max(0.0, min(1.0, float(self.config.get('immersion_affection_scale', 0.5) or 0)))
         with self._lock_for(uid), self.store.transaction():
             current = self.store.forget_generation('relationship', uid)
             if generation is None:
@@ -519,11 +643,24 @@ class RelationshipService:
         spam = is_repeat(user_text, recent_users, text_similarity,
                          window_seconds=float(self.config.get('galgame_repeat_window_seconds', 1800) or 0),
                          now=now)
-        hijack = is_narration_hijack(user_text)
+        hijack = is_narration_hijack(user_text) and not immersion
+        pending_for_judge = '' if immersion else str(rel.flags.get('pending_event') or '')
+        if pending_for_judge == THUNDER_EVENT and not (
+                rel.thunder_pending and thunder_disclosed_at
+                and thunder_disclosed_at == rel.flags.get('event_F_disclosed_at')):
+            pending_for_judge = ''
+        thunder_response = pending_for_judge == THUNDER_EVENT and not is_trivial(user_text, 1)
         verdict = None
-        if not spam and not hijack and not trivial:
-            verdict = (judge or self._judge)(rel, recent_lines, user_text, reply_text,
-                                            str(rel.flags.get('pending_event') or ''))
+        if immersion and not imm_scoring:
+            trivial = True                       # 沉浸好感结算关闭：不评审、不结算
+        if not spam and not hijack and (not trivial or thunder_response):
+            if judge is not None:
+                verdict = judge(rel, recent_lines, user_text, reply_text, pending_for_judge)
+            elif immersion:
+                verdict = self._judge(rel, recent_lines, user_text, reply_text, pending_for_judge,
+                                      immersion=True)
+            else:
+                verdict = self._judge(rel, recent_lines, user_text, reply_text, pending_for_judge)
 
         with self._lock_for(uid), self.store.transaction():
             if generation != self.store.forget_generation('relationship', uid):
@@ -535,9 +672,11 @@ class RelationshipService:
             spam = is_repeat(user_text, recent_users, text_similarity,
                              window_seconds=float(self.config.get('galgame_repeat_window_seconds', 1800) or 0),
                              now=now)
-            hijack = is_narration_hijack(user_text)
+            hijack = is_narration_hijack(user_text) and not immersion
+            if immersion and not imm_scoring:
+                trivial = True
 
-            pending = str(rel.flags.get('pending_event') or '')
+            thunder_pending = rel.thunder_pending
             raw, tag, level, note = 0, 'neutral', 0, ''
             if spam:
                 raw, tag, note = -1, 'spam', 'repeat'
@@ -549,7 +688,16 @@ class RelationshipService:
                 else:
                     raw, tag, level, note = (verdict['delta'], verdict['tag'],
                                              verdict['advance_level'], verdict['note'])
-                    if level > allowed_advance(rel.stage):         # 超前：代码说了算，但分轻重
+                    if level > allowed_advance(rel.stage) and immersion:
+                        # 沉浸篇章里的超前：故事里的亲昵本来就比现实关系近，惩罚玩家没有意义。
+                        # 不加分、不扣分，也不记「轻微越界」（歌伊靠关系块里的转场指引自己处理）；
+                        # 只有评审标出的 lie/rude 这类真恶劣照扣。
+                        if str(tag) in ('lie', 'rude'):
+                            raw = min(raw, -1)
+                        else:
+                            raw, tag = min(raw, 0), 'overstep'
+                        note = ('immersion_overstep ' + note).strip()
+                    elif level > allowed_advance(rel.stage):       # 超前：代码说了算，但分轻重
                         gap = level - allowed_advance(rel.stage)
                         mild_gap = int(self.config.get('galgame_mild_gap', 1) or 0)
                         if gap <= mild_gap:
@@ -570,6 +718,8 @@ class RelationshipService:
                             note = ('overstep ' + note).strip()
                         self._mark_mild_overstep(session_key, now)
 
+            if immersion:
+                note = _merge_notes('immersion', note)
             total = Outcome(stage_before=stage_before, stage_after=stage_before)
             applied = 0.0
             if shadow:
@@ -580,39 +730,51 @@ class RelationshipService:
                         total.stage_after = rel.stage
             else:
                 # 刷屏不再吞掉「今日首次互动」的加成：以前 spam 会连 +1 一起跳过，
-                # 等于同一件事罚两次（2026-11-10 抽查：748048217 只说了 1 句就从 2.0 掉到 1.0）。
+                # 等于同一件事罚两次（2026-11-10 抽查：1255975453 只说了 1 句就从 2.0 掉到 1.0）。
                 if not trivial and day_key(now) != rel.last_day:
                     applied += apply_presence(rel, now, p).applied
-                out = apply_delta(rel, raw, tag, now, p)
+                out = apply_delta(rel, raw, tag, now, p, scale=imm_scale if immersion else 1.0)
                 applied += out.applied
                 # apply_delta 会写回 diminished/daily_cap/locked 等限流 note，不能丢：
                 # 和评审 note 合并成一条（评审 note 在前），日志和 relationship_log 都看得到。
                 note = _merge_notes(note, out.note)
                 total.event_started = out.event_started
-                if verdict and verdict.get('mood'):
+                if not trivial and verdict and verdict.get('mood'):
                     rel.mood, rel.mood_until = verdict['mood'], now + MOOD_HOURS * 3600
                 # 羁绊事件：评审确认演完，或者超时自动完成（防止卡死）
                 pending = str(rel.flags.get('pending_event') or '')
-                if pending:
+                event_done = False
+                if immersion:
+                    pass                    # 沉浸篇章里事件暂停，既不推进也不超时
+                elif pending == THUNDER_EVENT:
+                    # 只计算披露后的有效互动。入队快照避免先前排队的互动挪用未来披露或轮数。
+                    if (thunder_response and rel.thunder_pending and verdict
+                            and thunder_disclosed_at == rel.flags.get('event_F_disclosed_at')
+                            and tag not in _EVENT_BLOCKED_TAGS
+                            and verdict['tag'] not in _EVENT_BLOCKED_TAGS
+                            and verdict['advance_level'] <= allowed_advance(rel.stage)
+                            and not verdict.get('event_deferred')):
+                        turns_done = int(rel.flags.get('event_F_response_turns') or 0) + 1
+                        rel.flags['event_F_response_turns'] = turns_done
+                        event_done = verdict.get('event_done') or turns_done >= p.event_timeout_turns
+                elif pending:
                     turns_done = int(rel.flags.get('event_turns') or 0)
-                    # 超时兜底只在"这一轮是正常互动"时才放行：
-                    # 否则刷屏、挑衅、旁白劫持、评审宕机拖到第 6 轮，都会把事件白白送过去。
-                    bad_tag = (str(tag) in ('rude', 'lie', 'spam', 'flirt_early', 'pushy',
-                                            'overstep', 'judge_fail'))
-                    timeout_ok = (turns_done >= p.event_timeout_turns
-                                  and not spam and not hijack and not bad_tag)
-                    if ((verdict and verdict.get('event_done') and turns_done >= 1)
-                            or timeout_ok):
-                        ev_out = complete_event(rel, pending, now, p)
-                        applied += ev_out.applied
-                        note = _merge_notes(note, ev_out.note or f'event_{pending}_done')
-                    elif turns_done >= p.event_timeout_turns:
+                    # 超时兜底只在"这一轮是正常互动"时才放行。
+                    timeout_ok = (turns_done >= p.event_timeout_turns and not spam and not hijack
+                                  and tag not in _EVENT_BLOCKED_TAGS)
+                    event_done = (verdict and verdict.get('event_done') and turns_done >= 1) or timeout_ok
+                    if not event_done and turns_done >= p.event_timeout_turns:
                         note = _merge_notes(note, 'event_timeout_blocked')
+                if event_done:
+                    ev_out = complete_event(rel, pending, now, p)
+                    applied += ev_out.applied
+                    note = _merge_notes(note, ev_out.note or f'event_{pending}_done')
                 total.stage_after = rel.stage
 
             # 主动谈资消耗判定：若本轮回复里已经实际提起了今日谈资，标记为已讲并停止后续轮次重复注入；
             # 若当日注入次数已用尽仍未提起，记为 last_unspoken_topic，不污染 told_topics。
-            if rel.flags.get('topic_text') and not rel.flags.get('topic_spoken'):
+            if (not thunder_pending and rel.flags.get('topic_text') and not rel.flags.get('topic_spoken')
+                    and not immersion):             # 沉浸篇章不注入谈资，也就谈不上"提没提"
                 t_text = str(rel.flags.get('topic_text') or '')
                 t_id = str(rel.flags.get('topic_id') or '')
                 if _topic_mentioned(t_text, reply_text):
@@ -647,11 +809,12 @@ class RelationshipService:
                 'affection': rel.affection, 'shadow': shadow}
 
     def _judge(self, rel: Relation, recent_lines: list[str], user_text: str,
-               reply_text: str, pending: str):
+               reply_text: str, pending: str, immersion: bool = False):
         if self.gateway is None:
             return None
         messages = build_judge_messages(rel.stage, allowed_advance(rel.stage), recent_lines,
-                                        user_text, reply_text, pending)
+                                        user_text, reply_text, pending, immersion=immersion,
+                                        thunder_disclosure=str(rel.flags.get('event_F_disclosure') or ''))
         req = ModelRequest(
             messages=messages,
             model=str(self.config.get('galgame_judge_model') or self.config.get('fast_model') or ''),
@@ -801,6 +964,117 @@ class RelationshipService:
         if log_limit:
             data['log'] = self.recent_log(uid, log_limit)
         return data
+
+    # ==================== 私聊主动搭话用（routing/private_active.py）====================
+    def proactive_candidates(self, min_stage: int, min_event_target: int) -> list:
+        """可能需要主动私聊的人：阶段 ≥ min_stage，或正有「目标阶段 ≥ min_event_target」的待演升段事件。
+
+        直接读关系表而不是靠「插件启动后说过话的人」的缓存——后者每次重载就清空，
+        而心动用户 3 天才发一次，几乎一定不在缓存里（2026-11-21 线上排查）。
+        主人（豁免）和冷却中的人不在候选里。返回 `[(uid, stage, 有无待演事件)]`。
+        """
+        now = time.time()
+        out = []
+        rows = self.store._conn().execute(
+            'SELECT user_id, stage, flags, locked_until FROM user_relationship').fetchall()
+        for uid, stage, raw_flags, locked_until in rows:
+            stage = int(stage or 0)
+            if float(locked_until or 0) > now or self.is_exempt(uid):
+                continue
+            try:
+                flags = json.loads(raw_flags or '{}')
+            except (TypeError, ValueError):
+                flags = {}
+            pending = str(flags.get('pending_event') or '')
+            if stage >= int(min_stage) or (pending and stage + 1 >= int(min_event_target)):
+                out.append((str(uid), stage, bool(pending)))
+        return out
+
+    def proactive_state(self, uid: str) -> dict:
+        """主动搭话需要的关系状态（只读）：阶段、待演事件、事件开始时间、已主动尝试次数。"""
+        rel = self.load(uid)
+        return {
+            'stage': rel.stage,
+            'pending_event': str(rel.flags.get('pending_event') or ''),
+            'event_turns': int(rel.flags.get('event_turns') or 0),
+            'event_started_at': float(rel.flags.get('event_started_at') or 0),
+            'event_attempts': int(rel.flags.get('pa_event_attempts') or 0),
+            'event_last_at': float(rel.flags.get('pa_event_last_at') or 0),
+            'exempt': self.is_exempt(uid),
+            'locked': rel.locked_until > time.time(),
+        }
+
+    def ensure_event_started_at(self, uid: str, now: float | None = None) -> float:
+        """有待演事件却没有开始时间（本功能上线前就已挂起的事件）：从现在起算，返回开始时间。"""
+        now = time.time() if now is None else float(now)
+        with self._lock_for(uid), self.store.transaction():
+            rel = self.load(uid)
+            if not rel.flags.get('pending_event'):
+                return 0.0
+            started = float(rel.flags.get('event_started_at') or 0)
+            if started <= 0:
+                rel.flags['event_started_at'] = now
+                self.save(rel)
+                return now
+            return started
+
+    def sweep_event_starts(self, min_target: int, now: float | None = None) -> list:
+        """补触发：已经越过下一档门槛、却从没触发过升段事件的人，现在把事件挂起。返回 `[(uid, 事件键)]`。
+
+        为什么需要：事件只在用户**下一次互动评分**时才挂起。骰主把心动门槛从 190 调到 170 之后，
+        好感 170.1 的人如果不说话，就永远不会「触及门槛」，主动私聊的 30 分钟计时也就永远不会开始。
+        这里只做「事件挂起」（与 `_try_advance` 里挂起事件那一段同口径，并记下开始时间），**不替他升段**；
+        只处理目标阶段 >= min_target 的；主人、冷却中、今天刚升过段的人不动。
+        """
+        now = time.time() if now is None else float(now)
+        p = self.params()
+        started = []
+        rows = self.store._conn().execute(
+            'SELECT user_id, stage, affection, days_active, locked_until FROM user_relationship WHERE stage < ?',
+            (MAX_STAGE,)).fetchall()
+        for uid, stage, affection, days_active, locked_until in rows:
+            nxt = int(stage) + 1
+            event = p.event_stages.get(nxt)
+            if (nxt < int(min_target) or not event or float(locked_until or 0) > now
+                    or float(affection or 0) < p.thresholds[nxt] or int(days_active or 0) < p.min_days[nxt]
+                    or self.is_exempt(uid)):
+                continue
+            with self._lock_for(uid), self.store.transaction():
+                rel = self.load(uid)
+                if (rel.stage != int(stage) or rel.flags.get('pending_event') or rel.flags.get(f'event_{event}_done')
+                        or rel.last_advance_day == day_key(now) or rel.affection < p.thresholds[nxt]):
+                    continue
+                rel.flags['pending_event'] = event
+                rel.flags['event_turns'] = 0
+                if event == THUNDER_EVENT:          # 与 state._try_advance 同口径：雷声事件从头开始
+                    for key in ('event_F_disclosure', 'event_F_disclosed_at', 'event_F_response_turns'):
+                        rel.flags.pop(key, None)
+                rel.flags['event_started_at'] = now
+                rel.flags['pa_event_attempts'] = 0
+                rel.flags.pop('pa_event_last_at', None)
+                self.save(rel)
+                started.append((str(uid), event))
+        return started
+
+    def mark_event_attempt(self, uid: str, now: float | None = None) -> None:
+        """她主动发出了一次升段事件的开场白：记次数与时间，并把 event_turns 加一。
+
+        event_turns 加一是关键：评审只在 `event_turns >= 1` 时才认可 event_done，
+        也就是「至少演过一轮」；主动开场白就是这一轮，用户随后的回应才能被判成"配合完成"。
+        刻意不走 `commit_prompt_effects`：那会顺带消费升阶演出提示、谈资和轻微越界反应，
+        这些是留给下一次**真实回复**的。
+        """
+        now = time.time() if now is None else float(now)
+        with self._lock_for(uid), self.store.transaction():
+            rel = self.load(uid)
+            if not rel.flags.get('pending_event'):
+                return
+            rel.flags['pa_event_attempts'] = int(rel.flags.get('pa_event_attempts') or 0) + 1
+            rel.flags['pa_event_last_at'] = now
+            rel.flags['event_turns'] = int(rel.flags.get('event_turns') or 0) + 1
+            if not rel.flags.get('event_started_at'):
+                rel.flags['event_started_at'] = now
+            self.save(rel)
 
     def list_relations(self, limit: int = 50, offset: int = 0) -> dict:
         conn = self.store._conn()

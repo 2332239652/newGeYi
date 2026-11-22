@@ -21,6 +21,10 @@ _DIRECT_RE = re.compile(
 _QUESTION_RE = re.compile(r'(?:[?？]|吗[？?]?$|呢[？?]?$|怎么(?:办|看|做|样)|为什么|是不是|要不要|能否|是否)')
 _EMOTION_RE = re.compile(r'累|难过|伤心|委屈|害怕|焦虑|崩溃|开心|高兴|想你|孤单|烦|压力|撑不住|哭')
 _ACK_RE = re.compile(r'^(?:嗯+|哦+|好(?:的|哦)?|行|收到|知道了|可以|对|是的|哈哈+|笑死|谢(?:谢|啦)|晚安|早安)[。！!～~…]*$')
+_THUNDER_ACK_RE = re.compile(
+    r'^(?:嗯[，、。\s]*)?(?:我(?:还?在(?:这儿|这里|听)?|听着|陪(?:着)?你)(?:呢|呀|哦)?'
+    r'|慢慢说|别怕|你慢慢说)[。！!～~…]*$'
+)
 _MEDIA_RE = re.compile(r'^(?:\【(?:图片|表情|语音|视频)\】|\[CQ:(?:image|face|record|video)[^]]*\])+$', re.IGNORECASE)
 
 
@@ -100,6 +104,10 @@ def classify_private_turn(runtime, msg: IncomingMessage, messages: list[Incoming
         except Exception:
             pass
         return triggered, 'focused_mode', 100 if triggered else 0
+    if _THUNDER_ACK_RE.fullmatch(text.strip()):
+        disclosed_before = getattr(getattr(runtime, 'relationship', None), 'thunder_disclosed_before', None)
+        if disclosed_before is not None and disclosed_before(msg, messages):
+            return True, 'thunder_continuation', 100
 
     score = 0
     if _QUESTION_RE.search(text):

@@ -149,8 +149,20 @@ _AMBIENT_KEYWORDS = frozenset({
     '远方', '东方', '家里', '从小',
 })
 
-# 第二人称与通用角色锚点，避免把群友自述当作世界书查询。
-_PERSONA_ANCHORS = ('你', '歌伊', '人家', '异世界', '你们世界', '你的世界')
+# 指向歌伊或异世界设定的锚点词：出现任一即说明话题与歌伊/她的世界相关，放行弱关键词。
+_PERSONA_ANCHORS = (
+    '你', '歌伊', '修女', '教会', '清泉', '圣职', '猎人', '猎人公会', '异世界', '你们那', '你那边',
+    '你们世界', '你的世界', '人家', '月白', '逐影', '格伦', '米娅', '莱妮', '罗莎', '安娜',
+    '面包屑', '天灾', '拟灾', '粒子', '化人', '麦穗', '渊海', '登仙楼', '玄门', '东陆',
+    '西陆', '西大陆', '冒险家', '神圣粒子', '治愈粒子', '苦力怕', '末影',
+)
+
+# 群聊中，单独的第二人称不能证明是在问歌伊。这里仅保留能指向歌伊或其世界的
+# 实体/称呼；“你”“人家”不属于显式锚点，“你们那边/你的世界”这类则是明确世界指向。
+_GROUP_EXPLICIT_ANCHORS = tuple(
+    anchor for anchor in _PERSONA_ANCHORS
+    if anchor not in ('你', '人家')
+)
 
 # 群友自述或现代/第三方话题干扰词：当句子里没有 _PERSONA_ANCHORS，却出现这些词时，
 # 说明群友在聊自己或现代事物（如“我今天吃了个汉堡”“这款游戏的技能树”“今天学习高数”），拦截弱关键词。
@@ -184,6 +196,15 @@ _BRIDGE_CUES = (
     '与它', '比起来', '相比', '有什么区别', '怎么区分', '什么关系', '有什么关系',
     '那后来', '那然后', '那之后', '还有呢', '还有吗',
 )
+
+# 第三方人物条目的性别/指代归属，防止问“他”（哥哥/格伦）时串出月白，或问“她”时串出哥哥。
+_MALE_NPC_ENTRIES = frozenset({
+    'origin-brother', 'origin-brother-aftermath', 'origin-reunion', 'origin-reunion-meeting',
+    'origin-vague', 'town-friends',
+})
+_FEMALE_NPC_ENTRIES = frozenset({'friend-yuebai', 'friend-yuebai-worry', 'town-friends'})
+_ALL_NPC_ENTRIES = _MALE_NPC_ENTRIES | _FEMALE_NPC_ENTRIES
+
 
 def _positive_int(value: Any) -> int:
     """把配置里的 max_chars 解析成正整数；非法/缺省一律返回 0（表示用默认值）。"""
@@ -325,12 +346,12 @@ class _Entry:
     __slots__ = (
         'keywords', 'weak_keywords', 'excludes', 'links', 'priority',
         'content', 'max_chars', 'always', 'term_freq', 'length',
-        'id', 'min_stage', 'max_stage', 'scope', 'topic', 'pronouns',
+        'id', 'min_stage', 'max_stage', 'scope', 'topic',
     )
 
     def __init__(self, keywords, content, max_chars, always,
                  entry_id='', min_stage=None, max_stage=None, scope='both', topic=False,
-                 weak_keywords=None, excludes=None, links=None, priority=0.0, pronouns=None):
+                 weak_keywords=None, excludes=None, links=None, priority=0.0):
         self.keywords = list(keywords or [])
         self.weak_keywords = list(weak_keywords or [])
         self.excludes = list(excludes or [])
@@ -344,7 +365,6 @@ class _Entry:
         self.max_stage = max_stage
         self.scope = scope if scope in ('private', 'group') else 'both'
         self.topic = bool(topic)
-        self.pronouns = set(pronouns or ()) & {'他', '她'}
         # 文档 = 强/弱关键词 + 正文。关键词也算进词频，但命中另有显式加成。
         all_kws = ' '.join(self.keywords + self.weak_keywords)
         tokens = tokenize(all_kws + ' ' + content)
@@ -414,7 +434,6 @@ class WorldbookService:
                                 excludes=clean_excludes,
                                 links=clean_links,
                                 priority=priority,
-                                pronouns=_clean_str_list(item.get('pronouns'), lower=False),
                             )
                             entries.append(entry)
                             raw_item = {
@@ -434,8 +453,6 @@ class WorldbookService:
                                 raw_item['excludes'] = clean_excludes
                             if clean_links:
                                 raw_item['links'] = clean_links
-                            if entry.pronouns:
-                                raw_item['pronouns'] = sorted(entry.pronouns)
                             if priority:
                                 raw_item['priority'] = priority
                             raw_entries.append(raw_item)
@@ -510,10 +527,10 @@ class WorldbookService:
 
         规则：
         1. 若句子出现人称代词（他/她）且无第二人称（你/歌伊），按性别归属仅放行对应第三方人物条目，
-           例如让使用「她」的追问优先匹配标注了该代词的第三方条目。
+           避免把“她喜欢吃什么”（问月白）误当成问歌伊本人，也避免把“他平时在哪”（问哥哥）串给月白。
         2. 若句子出现事物代词（它/它们）且无第二人称：直接关键词阶段不放行角色泛词，
            但多轮追问阶段（allow_pronoun_followup=True）允许指代前文的怪物/天灾/猫咪等条目。
-        3. 若句子包含指向歌伊/异世界的锚点（例如你或歌伊），直接放行。
+        3. 若句子包含指向歌伊/异世界的锚点（你/歌伊/修女/教会/清泉/猎人…），直接放行。
         4. 若句子不含锚点，但带有明显的第一人称自述或现代生活/游戏干扰词（我今天…/我家…/这款游戏…/高数…），
            说明是群友聊自己的事，予以拦截。
         5. 其余情况（无主语提问如“平时喜欢吃什么？”或短句“这件衣服好看”），放行。
@@ -524,16 +541,21 @@ class WorldbookService:
         has_male = any(p in lowered for p in ('他', '他们'))
         has_neuter = any(p in lowered for p in ('它', '它们'))
         if (has_female or has_male) and not has_second and entry is not None:
-            requested = ({'她'} if has_female else set()) | ({'他'} if has_male else set())
-            if entry.pronouns:
-                if not requested & entry.pronouns:
+            allowed_npcs: set[str] = set()
+            if has_female:
+                allowed_npcs.update(_FEMALE_NPC_ENTRIES)
+            if has_male:
+                allowed_npcs.update(_MALE_NPC_ENTRIES)
+            if entry.id not in allowed_npcs:
+                # 已知专属其他性别的人物条目严禁串台（例如问“她”绝不命中哥哥，问“他”绝不命中月白）
+                if entry.id in _ALL_NPC_ENTRIES or not allow_pronoun_followup:
                     return False
-            else:
-                content_matches = (
-                    (has_female and any(term in entry.content for term in ('她', '少女', '婶')))
-                    or (has_male and any(term in entry.content for term in ('他', '哥哥', '兄', '大叔', '会长', '头领')))
+                # 对未登记在固定集合里的自定义/测试人物条目，仅在多轮追问且正文有对应人称特征时放行
+                content_ok = (
+                    (has_female and any(k in entry.content for k in ('她', '少女', '猫娘', '婶')))
+                    or (has_male and any(k in entry.content for k in ('他', '哥哥', '兄', '大叔', '会长', '头领')))
                 )
-                if not allow_pronoun_followup or not content_matches:
+                if not content_ok:
                     return False
         if has_neuter and not has_second and not allow_pronoun_followup:
             if not any(anchor in lowered for anchor in _PERSONA_ANCHORS):
@@ -626,6 +648,29 @@ class WorldbookService:
                 if dist <= anchor_dist + 1 or eid in focus_cluster:
                     focused[eid] = (dist, kws)
         return focused
+
+    @staticmethod
+    def _recent_content(item: Any) -> str:
+        """Read a recent line while accepting both the legacy string form and metadata rows."""
+        if isinstance(item, dict):
+            return str(item.get('content') or '').strip()
+        return str(item or '').strip()
+
+    @staticmethod
+    def _group_recent_matches_speaker(item: Any, speaker_id: str) -> bool:
+        """Group context may only come from this speaker or a reply paired to them.
+
+        PromptBuilder marks an assistant row with the sender of the user row it answers.
+        Older callers can still pass plain strings; those retain the historic behavior.
+        """
+        if not isinstance(item, dict) or not speaker_id:
+            return True
+        role = str(item.get('role') or '')
+        if role == 'user':
+            return str(item.get('sender_id') or '') == speaker_id
+        if role == 'assistant':
+            return str(item.get('reply_to_sender_id') or '') == speaker_id
+        return False
 
     @classmethod
     def _match_keywords(cls, text: str, entry: _Entry) -> tuple[list[str], list[str]]:
@@ -720,13 +765,18 @@ class WorldbookService:
         return [{'id': e.id, 'content': e.content} for e in docs
                 if e.topic and self._visible(e, stage, scope)]
 
-    def inspect_lookup(self, text: str, recent: list[str] | None = None,
+    def inspect_lookup(self, text: str, recent: list[str | dict] | None = None,
                        max_entries: int | None = None,
                        max_chars_per_entry: int = DEFAULT_MAX_CHARS_PER_ENTRY,
                        stage: int | None = None, scope: str = 'both',
                        max_total_chars: int | None = None,
-                       story_mode: bool = False) -> list[dict]:
+                       story_mode: bool = False, *, is_group: bool = False,
+                       current_speaker_id: str = '', mentioned_bot: bool = False,
+                       exclude_entry_ids: set[str] | None = None) -> list[dict]:
         """带诊断信息的检索：返回命中的条目详情列表（供调试台与测试分析）。
+
+        `recent` 接受旧版字符串列表，也接受带 role/sender_id/reply_to_sender_id/content 的消息记录。
+        群聊结构化记录按当前说话人过滤；字符串列表仍按旧行为处理。
 
         当 `story_mode=True`（剧情探索模式）时：
         1. 默认注入条数上限从 3 条提升至 6 条（总字数预算从 2400 提升至 4200）；
@@ -748,16 +798,21 @@ class WorldbookService:
         current = str(text or '').strip()
         current_tokens = tokenize(current)
         recent_window = 8 if story_mode else 5
-        recent_lines = [
-            str(r or '').strip() for r in list(recent or [])[-recent_window:] if str(r or '').strip()
-        ]
+        recent_items = [r for r in list(recent or [])
+                        if (not is_group or self._group_recent_matches_speaker(
+                            r, str(current_speaker_id or '').strip()))
+                        and self._recent_content(r)]
+        recent_items = recent_items[-recent_window:]
+        recent_lines = [self._recent_content(r) for r in recent_items]
         if not current_tokens and not recent_lines:
             return []
+
+        excluded_ids = {str(eid) for eid in (exclude_entry_ids or set()) if str(eid)}
 
         visible_items: list[tuple[int, _Entry, list[str], list[str]]] = []
         has_strong_direct = False
         for index, entry in enumerate(docs):
-            if entry.always or entry.topic:
+            if entry.id in excluded_ids or entry.always or entry.topic:
                 continue
             if not self._visible(entry, stage, scope):
                 continue
@@ -767,6 +822,27 @@ class WorldbookService:
             if strong_hits:
                 has_strong_direct = True
             visible_items.append((index, entry, strong_hits, effective_weak))
+
+        group_recent_bot_reply = bool(is_group and current_speaker_id and any(
+            isinstance(item, dict)
+            and item.get('role') == 'assistant'
+            and str(item.get('reply_to_sender_id') or '') == str(current_speaker_id)
+            for item in recent_items
+        ))
+        group_entity_hit = any(
+            keyword not in _AMBIENT_KEYWORDS
+            for _, _, strong_hits, _ in visible_items
+            for keyword in strong_hits
+        )
+        group_targeted = bool(
+            mentioned_bot
+            or '歌伊' in current
+            or any(anchor in current for anchor in _GROUP_EXPLICIT_ANCHORS)
+            or group_entity_hit
+            or (group_recent_bot_reply and self._is_continuation_query(
+                current, has_strong_direct, story_mode=story_mode))
+        )
+        group_you_without_target = bool(is_group and '你' in current and not group_targeted)
 
         visible_docs = [entry for _, entry, _, _ in visible_items]
         allow_context = bool(recent_lines) and self._is_continuation_query(
@@ -783,8 +859,14 @@ class WorldbookService:
             for line in active_lines:
                 context_tokens.extend(tokenize(line))
 
+        # 真实短追问继承可信主话题时，继承条目先于偶然的纯 BM25 候选；
+        # 当前句命中明确实体时，仍由当前句直接命中优先。
+        prioritize_context = bool(allow_context and recent_anchors and not has_strong_direct)
         scored_map: dict[str, dict] = {}
         for index, entry, strong_hits, effective_weak in visible_items:
+            if group_you_without_target:
+                # 群里的“你”可能指任何人，不能单独给弱词或泛词 BM25 开绿灯。
+                continue
             direct_hit = bool(strong_hits or effective_weak)
             context_hit = False
             matched_kws: list[str] = []
@@ -810,7 +892,7 @@ class WorldbookService:
                     matched_kws = anchor_kws
                     kw_bonus = CONTEXT_KEYWORD_BONUS * (0.85 ** dist)
                     source = 'context_keyword'
-                    tier = 2
+                    tier = 4 if prioritize_context else 2
 
             bm25_cur = self._bm25(current_tokens, entry)
             bm25_ctx = (
@@ -874,7 +956,7 @@ class WorldbookService:
                 parent_boost = min(1.5, float(item['score']) * 0.05)
                 for link_pos, linked_id in enumerate(src_entry.links):
                     target = by_id.get(linked_id)
-                    if target is None or target.always or target.topic:
+                    if linked_id in excluded_ids or target is None or target.always or target.topic:
                         continue
                     if not self._visible(target, stage, scope):
                         continue
@@ -921,7 +1003,7 @@ class WorldbookService:
                     hop1_boost = min(1.0, hop1_score * 0.04)
                     for link_pos, linked_id in enumerate(hop1_entry.links):
                         target = by_id.get(linked_id)
-                        if target is None or target.always or target.topic:
+                        if linked_id in excluded_ids or target is None or target.always or target.topic:
                             continue
                         if not self._visible(target, stage, scope):
                             continue
@@ -992,7 +1074,7 @@ class WorldbookService:
             })
         return results
 
-    def lookup(self, text: str, recent: list[str] | None = None,
+    def lookup(self, text: str, recent: list[str | dict] | None = None,
                max_entries: int | None = None,
                max_chars_per_entry: int = DEFAULT_MAX_CHARS_PER_ENTRY,
                stage: int | None = None, scope: str = 'both',

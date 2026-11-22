@@ -632,6 +632,28 @@ class SQLiteStore:
                         'created_at': r[4], 'metadata': metadata if isinstance(metadata, dict) else {}})
         return out
 
+    def latest_sender_names(self, user_ids) -> dict:
+        """一批 QQ 号 → 最近一次发言时带的昵称（面板里认人用）。查不到的号不在结果里。
+
+        先看私聊历史（turns），再看群聊缓冲（memory_buffer）补漏；各一条 GROUP BY 查询，
+        不会按人逐个扫表。昵称是平台发来的原样文本，调用方展示时自己负责转义/脱敏。
+        """
+        wanted = [str(u).strip() for u in user_ids if str(u or '').strip()]
+        found: dict = {}
+        for table in ('turns', 'memory_buffer'):
+            missing = [u for u in wanted if u not in found]
+            for start in range(0, len(missing), 200):
+                chunk = missing[start:start + 200]
+                marks = ','.join('?' for _ in chunk)
+                rows = self._conn().execute(
+                    "SELECT sender_id, sender_name, MAX(id) FROM %s WHERE role='user' AND sender_id IN (%s) "
+                    "AND sender_name<>'' GROUP BY sender_id" % (table, marks), chunk).fetchall()
+                for uid, name, _ in rows:
+                    name = str(name or '').strip()
+                    if name and name != uid:
+                        found[str(uid)] = name
+        return found
+
     def clear_turns(self, session_key: str) -> None:
         self._conn().execute('DELETE FROM turns WHERE session_key=?', (session_key,))
 
@@ -1208,6 +1230,14 @@ class SQLiteStore:
             conn.execute('DELETE FROM user_relationship WHERE user_id=?', (uid,))
             conn.execute('DELETE FROM relationship_log WHERE user_id=?', (uid,))
             conn.execute('DELETE FROM settings WHERE key=?', ('rel_mild:' + str(session_key),))
+            # 篇章小结（私聊剧情的共同回忆）与沉浸设定卡一样属于这个人，一并清掉
+            for prefix in ('story.recap:', 'story.recap_pending:', 'story.recap_fail:', 'immersion.card:',
+                           'story.ledger:'):
+                full = prefix + str(session_key) + ':'
+                conn.execute('DELETE FROM settings WHERE substr(key,1,?)=?', (len(full), full))
+            # 旁白的每日次数是按人记的（不是按会话）：忘了我 = 重新开始，次数一并清零
+            conn.execute('DELETE FROM settings WHERE substr(key,1,?)=?',
+                         (len('narrator.count:' + uid + ':'), 'narrator.count:' + uid + ':'))
             for scope in sessions:
                 if scope != 'global':
                     self.purge_episode_user(scope, uid, high)
@@ -1487,7 +1517,7 @@ class SQLiteStore:
         而提炼按**消息量**算（每 `memory_curate_messages` 条一次）。
         小群一天几十次提炼，配额瞬间见底。
 
-        线上实测（群 957309761，19 人，配额 40）：
+        线上实测（群 1894435455，19 人，配额 40）：
 
             09-17   提炼 39 + 被动 6 + 主动 21 = 66   ★ 超配额
             09-18   提炼 33 + 被动 0 + 主动 10 = 43   ★ 超配额

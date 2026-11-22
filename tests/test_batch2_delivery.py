@@ -39,7 +39,7 @@ class DeliveryTest(unittest.TestCase):
             # Match the real gateway's independent accounting before delivery.
             self.rt.store.add_api_call(msg.session.as_text(), kind, self.result.model,
                                        self.result.input_tokens, self.result.output_tokens, 2, True)
-            return self.result, self.result.text
+            return self.result, self.result.text, False
         self.rt._ask = Mock(side_effect=generate)
     def tearDown(self):
         self.rt.save(None)

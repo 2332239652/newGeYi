@@ -106,13 +106,13 @@ class PrivateGate:
         return self._key('use', session_key) if kind == 'user' else 'priv.gday'
 
     # ---------- 判断 ----------
-    def allow(self, msg) -> tuple[bool, str]:
-        """能不能为这条私聊消息排一次回复。返回 (放行, 原因码)。"""
+    def allow(self, msg, *, check_trigger: bool = True) -> tuple[bool, str]:
+        """检查私聊限制。主动搭话没有对应的入站触发词，可略过该项。"""
         session_key = msg.session.as_text()
 
         # ① 触发词模式：没叫她就只当没看见（消息仍会进记忆缓冲，她知道你在说啥）
-        if self.trigger_only() and not (getattr(msg, 'mentioned_bot', False)
-                                        or self.hit_trigger(getattr(msg, 'text', ''))):
+        if check_trigger and self.trigger_only() and not (getattr(msg, 'mentioned_bot', False)
+                                                          or self.hit_trigger(getattr(msg, 'text', ''))):
             return False, 'trigger'
 
         # ② 防连发：两条回复之间留最小间隔

@@ -25,7 +25,7 @@ os.environ['GEYI_DATA_DIR'] = _SCRATCH
 from newGeYi.models import IncomingMessage, SessionKey  # noqa: E402
 from newGeYi.routing.message_router import MessageRouter  # noqa: E402
 
-BOT = '00000000000000000000000000000000'
+BOT = '9857f8fabcf9aba3ca4eb5f83cc3b727'
 STRANGER = '1000000002'
 PRIVATE_KEY = '%s:qq:onebot:private:-:%s' % (BOT, STRANGER)
 

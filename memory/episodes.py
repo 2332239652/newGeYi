@@ -34,6 +34,14 @@ _HISTORICAL = re.compile(
 _THIRD_PERSON = re.compile(r'他|她|他们|她们|张三|李四|王五|别人|其他人|朋友|同事|室友')
 _SENTENCE_RE = re.compile(r'[^。！？!?；;\n]+[。！？!?；;\n]*')
 _PAREN_STAGE_RE = re.compile(r'[（(【*][^）)】*]*[）)】*]')
+# 邀请/计划/提议的标记：日常聊天里，带这些的句子说的是「打算做」而不是「已经一起做了」，该是约定而不是经历
+# （2026-11-21 线上抽样："那我们就出发吧！""吃完我们去散散步吧""待会儿正好带你去看看"都被记成了共同经历）。
+_PLAN = re.compile(r'待会|等会|等下|一会儿|下次|改天|打算|准备|要不|不如|想要|吧[！!。~～…\s]*$|吗[？?\s]*$|[？?]')
+# 剧情篇章里「邀请 + 对方接受」本来就是共演的形式，动作描写也是；所以剧情里只拦**疑问/将来式/打算**这类
+# 无论在哪都不是「已发生」的句子（线上抽样："要不要跟我一起去买？""那我们现在就过去？""待会儿正好带你去看看"）。
+_PLAN_STORY = re.compile(r'待会|等会|等下|一会儿|下次|改天|打算|准备|要不|不如|想要|吗[？?\s]*$|[？?]')
+# 自动过期的约定提议在 result 里带这个前缀（列表里据此单独归类）
+EXPIRED_RESULT_PREFIX = '自动过期'
 _GENERIC = re.compile(r'明天|后天|昨天|今天|两人|双方|我们|你们|一起|约好|约定|答应|承诺|保证|确认|确实|记得|已经|完成|结果|收到|成功|取消|撤回|上次|后来|这次|本人|对方|歌伊|用户|可以|帮你|陪你|给你|我会|好了')
 
 
@@ -381,6 +389,25 @@ class EpisodeMemory:
                 user = [e for e in evidence if e['role'] == 'user']
                 if kind == 'event':
                     body, proof = item['summary'], item['evidence_type']
+                    if space == 'chat' and _PAREN_STAGE_RE.fullmatch(body.strip()):
+                        # 日常聊天里整句只是括号动作描写，不是「已经共同经历的事」（剧情里动作描写就是共演形式，不拦）
+                        raise ValueError('episode body is only a stage direction')
+                    if proof in ('co_enacted', 'confirmed') and (_PLAN if space == 'chat' else _PLAN_STORY).search(
+                            body.strip()):
+                        # 日常聊天：邀请/计划/提议都不是经历；剧情里只拦疑问/将来式/打算（邀请+接受是合法共演）
+                        raise ValueError('episode shared event is a plan/invitation, not an experience')
+                    window = int(self.config.get('memory_group_report_window_seconds', 1800) or 0)
+                    if proof == 'user_report' and window > 0 and ':group:' in session_key and 'id' not in item:
+                        # 群里同一个人短时间连续的零碎小事（比如反复"投喂歌伊××"）最多记一条，别刷屏
+                        recent = self.store._conn().execute(
+                            "SELECT COUNT(*) FROM memory_events WHERE session_key=? AND user_id=? "
+                            "AND evidence_type='user_report' AND created_at>=?",
+                            (session_key, uid, int(time.time()) - window)).fetchone()[0]
+                        pending = sum(1 for plan in plans if plan['kind'] == 'event'
+                                      and plan['item']['user_id'] == uid and 'id' not in plan['item']
+                                      and plan['item']['evidence_type'] == 'user_report')
+                        if recent + pending >= 1:
+                            raise ValueError('episode group user_report rate limit')
                     if proof in ('co_enacted', 'confirmed'):
                         for e in evidence:
                             for sent in _relevant_sentences(snap['records'][e['record_id']]['content'], e['quote']):
@@ -488,6 +515,50 @@ class EpisodeMemory:
                 plans.append({'kind': kind, 'item': item, 'space_id': space, 'evidence': evidence,
                               'operation_key': operation_key, 'payload_hash': _hash(item)})
         return {'session_key': session_key, 'snapshot': snap, 'operations': plans}
+
+    # 这些错误说明**整批**的前提已经不成立（快照/遗忘/来源已变），必须整批中止；
+    # 其余校验失败只说明「这一条候选不合格」，只丢它。
+    # 注意是 'episode snapshot'（会话不符/遗忘/代际变化），不能写成 'snapshot'：
+    # 「引用了快照之外的 ID」（'episode update outside snapshot'）只是这一条候选的问题。
+    BATCH_FATAL = ('stale', 'episode snapshot', 'forgotten')
+
+    def drop_invalid(self, session_key, data, rows, allowed_snapshot):
+        """逐条校验经历/约定候选，**只丢不合格的那几条**，返回 `(干净的 data 副本, [(字段, 原因)])`。
+
+        为什么（2026-11-21，线上数据）：`validate` 遇到第一条不合格候选就整体抛错，curator 于是把**整批**作废——
+        用户事实、群摘要、其他合格的经历全部丢掉，游标不前进，同一批反复重试。线上 6 天里私聊批次
+        68% 因此作废（130 次作废 vs 62 次成功），而且占比随经历功能被使用逐日上升（4% → 16%）。
+        这里每条候选仍然走完全相同的严格校验（直接复用 `validate`），所以安全性不变，只是粒度从「整批」降到「一条」。
+
+        逐条累计校验（已保留的 + 当前这条一起验），因此同批内重复目标、重复操作这类**条目之间**的冲突
+        也会落到后来的那一条上。`BATCH_FATAL` 里的错误照旧向上抛，由调用方走整批失败路径。
+        """
+        clean = dict(data)
+        dropped = []
+        kept = {'shared_events': [], 'commitment_changes': []}
+        for field in ('shared_events', 'commitment_changes'):
+            if field not in data:
+                continue
+            items = data[field]
+            if not isinstance(items, list):
+                dropped.append((field, 'episode schema: ' + field + ' must be array'))
+                items = []
+            if len(items) > 2:
+                dropped.append((field, 'episode schema: ' + field + ' more than 2 (extra dropped)'))
+                items = items[:2]
+            for item in items:
+                trial = {name: list(values) for name, values in kept.items()}
+                trial[field].append(item)
+                try:
+                    self.validate(session_key, trial, rows, allowed_snapshot)
+                except ValueError as exc:
+                    if any(tag in str(exc) for tag in self.BATCH_FATAL):
+                        raise
+                    dropped.append((field, str(exc)))
+                    continue
+                kept[field].append(item)
+            clean[field] = kept[field]
+        return clean, dropped
 
     def _check_snapshot(self, snap):
         session_key = snap['session_key']
@@ -704,10 +775,43 @@ class EpisodeMemory:
                           0, result, _hash(result), 'user', str(user_id), 'manual', '', '', int(time.time())))
             return True
 
+    def expire_stale_proposals(self, days, now=None):
+        """把超过 `days` 天仍停在「待确认」的约定提议自动过期（标成已取消，result 带「自动过期」前缀）。
+
+        为什么（2026-11-21 线上数据）：42 条约定里 38 条永远停在 proposed，没有任何生命周期，只会越积越多，
+        「我的约定」被一长串从没成立的提议淹没。过期的提议不再展示在主列表、不再被常驻召回，
+        玩家仍可在列表尾部看到「另有 N 条超时未确认的提议已自动过期」。
+
+        只动 proposed；open/fulfilled/cancelled/superseded 一律不碰。**不调 `_management_barrier`**：
+        那是人工管理动作的屏障（会推进全局遗忘版本、清掉群摘要和场景纸条），自动清理不该触发这些副作用；
+        提议本来就不进场景纸条（纸条明确不记承诺）。返回过期的条数。
+        """
+        days = int(days or 0)
+        if days <= 0:
+            return 0
+        stamp = int(time.time() if now is None else now)
+        cutoff = stamp - days * 86400
+        result = f'{EXPIRED_RESULT_PREFIX}：超过 {days} 天未确认'
+        with self.store.transaction() as conn:
+            rows = conn.execute(
+                "SELECT id,session_key,space_id,user_id,version FROM memory_commitments "
+                "WHERE status='proposed' AND updated_at<?", (cutoff,)).fetchall()
+            for entity_id, session_key, space_id, user_id, version in rows:
+                conn.execute("UPDATE memory_commitments SET status='cancelled',result=?,version=?,updated_at=? "
+                             "WHERE id=? AND status='proposed'", (result, version + 1, stamp, entity_id))
+                conn.execute('INSERT INTO memory_episode_evidence(kind,entity_id,entity_version,session_key,space_id,'
+                             'user_id,record_id,quote,content_hash,role,recipient_id,delivery_level,message_id,reply_to,'
+                             'occurred_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                             ('commitment', entity_id, version + 1, session_key, space_id, user_id,
+                              0, result, _hash(result), 'user', user_id, 'auto_expire', '', '', stamp))
+        return len(rows)
+
     def _resident_rows(self, known, caps):
         """常驻名额：最近 1 条未完成约定 + 最近 1 条共同经历，不要求关键词命中。
 
-        简短回复可能和前一轮约定没有共同关键词。
+        线上问题（文档第 4 节给实现的备注 3）：对方常说「我到了」「回去了」，
+        与「我会去镇口接你的」没有共同二字词，`_anchors` 交集为空，
+        于是这条约定永远注入不进去——她记得，却永远想不起来。
         所以每轮无条件带 1 条最近约定 + 1 条最近经历；某类没有候选时，
         把空出来的名额让给另一类（仍受该类条数上限约束）。
         """
@@ -741,6 +845,10 @@ class EpisodeMemory:
         if not self.config.get('memory_episodes_enabled', True):
             return ''
         known = self.list_for_user(session_key, user_id, space_id, limit=60)
+        # 自动过期的提议从来没成立过，不该再被歌伊在聊天里提起（人工取消的仍保留，让她知道"取消过"）
+        known['commitments'] = [
+            r for r in known['commitments']
+            if not (r.get('status') == 'cancelled' and str(r.get('result') or '').startswith(EXPIRED_RESULT_PREFIX))]
         keys = _anchors(query)
         def score(row):
             text = (row.get('summary', row.get('content', '')) + row.get('hook', '') + row.get('result', '')

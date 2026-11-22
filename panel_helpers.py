@@ -24,7 +24,8 @@ BOOL_KEYS = {
     'image_enabled', 'emote_enabled', 'voice_enabled', 'rest_enabled', 'rest_private_forever',
     'panel_local_enabled',
     'galgame_enabled', 'galgame_shadow', 'galgame_owner_exempt',
-    'reply_audit_enabled', 'religion_guard_enabled',
+    'immersion_enabled', 'immersion_affection_enabled', 'story_recap_enabled', 'narrator_enabled',
+    'reply_audit_enabled', 'religion_guard_enabled', 'meta_leak_guard_enabled', 'leak_retry_enabled',
     'sleep_enabled', 'sleep_notice_once', 'sleep_owner_exempt',
     'sponsor_memory_keep',
     'memory_relevance_enabled', 'memory_temporal_anchor', 'memory_cross_group_enabled',
@@ -32,7 +33,8 @@ BOOL_KEYS = {
     'active_escalate_enabled', 'gate_scorer_enabled', 'group_quota_enabled',
     'collapse_short_multiline', 'strip_repeated_ellipsis', 'strip_trailing_period',
     'scene_enabled',
-    'private_active_enabled',
+    'private_active_enabled', 'private_active_event_sweep', 'private_active_llm_enabled',
+    'image_gen_enabled', 'image_gen_group_enabled', 'image_proactive_enabled', 'image_allow_intimate',
 }
 # 数字键 = (最小值, 最大值, 必须整数)。只开放确有热更新语义的字段。
 NUMBER_KEYS = {
@@ -72,6 +74,12 @@ NUMBER_KEYS = {
     'galgame_event_bonus': (0, 20, False),
     'galgame_repeat_window_seconds': (0, 86400, True),
     'galgame_mild_gap': (0, 3, True),
+    'immersion_affection_scale': (0, 1, False),
+    'story_recap_inject_chars': (0, 3000, True), 'story_recap_max_tokens': (200, 8000, True),
+    'memory_proposal_expire_days': (0, 365, True), 'memory_group_report_window_seconds': (0, 86400, True),
+    'narrator_daily_limit': (0, 1000, True), 'narrator_max_chars': (60, 600, True),
+    'narrator_max_tokens': (200, 8000, True), 'narrator_lore_entries': (0, 30, True),
+    'narrator_recent_turns': (0, 30, True), 'narrator_summary_chars': (200, 2000, True),
     'voice_poke_rate': (0, 1, False), 'voice_speed': (0.5, 2, False), 'voice_timeout': (1, 120, False),
     'image_max_per_turn': (1, 10, True), 'image_max_bytes': (1024, 12582912, True),
     'image_total_max_bytes': (1024, 33554432, True), 'image_download_timeout': (1, 60, False),
@@ -101,6 +109,20 @@ NUMBER_KEYS = {
     'private_active_quiet_start': (0, 23, True),
     'private_active_quiet_end': (0, 23, True),
     'private_active_tick_seconds': (10, 3600, True),
+    'private_active_llm_max_chars': (30, 300, True),
+    'private_active_llm_max_tokens': (100, 8000, True),
+    # 歌伊生图
+    'image_daily_quota_tier1': (0, 50, True), 'image_daily_quota_tier2': (0, 100, True),
+    'image_proactive_chance': (0, 1, False), 'image_proactive_daily_per_user': (0, 5, True),
+    'image_max_concurrent': (1, 4, True), 'image_max_pending': (1, 20, True),
+    'image_user_cooldown_seconds': (0, 600, True),
+    'private_active_min_stage': (1, 5, True),
+    'private_active_interval_hours_stage4': (1, 720, False),
+    'private_active_interval_hours_stage5': (1, 720, False),
+    'private_active_event_min_target_stage': (1, 5, True),
+    'private_active_event_delay_minutes': (0, 1440, False),
+    'private_active_event_retry_hours': (1, 720, False),
+    'private_active_event_max_attempts': (1, 10, True),
     'scene_retry_seconds': (0, 86400, True),
 }
 ENUM_KEYS = {
@@ -109,7 +131,8 @@ ENUM_KEYS = {
 STRING_KEYS = {'assistant_name': 80, 'active_quiet_hours': 11, 'reply_audit_fallback': 2000,
                'galgame_judge_model': 120, 'affection_provider': 80,
                'sponsor_thanks_text': 200,
-               'sleep_window': 11, 'sleep_notice_text': 120, 'scene_provider': 80}
+               'sleep_window': 11, 'sleep_notice_text': 120, 'scene_provider': 80, 'narrator_provider': 80,
+               'image_artist': 600}
 LIST_KEYS = {'triggers': (50, 80), 'owner_ids': (50, 40), 'ignore_sender_ids': (200, 40),
              'incomplete_tails': (100, 80), 'galgame_exempt_ids': (50, 40),
              'sponsor_ids': (500, 40), 'sponsor_tier1_ids': (500, 40),

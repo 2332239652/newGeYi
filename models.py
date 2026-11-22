@@ -45,6 +45,10 @@ class IncomingMessage:
     # 私聊防抖已把原始用户轮写入 turns；process_job 不再重复添加合并文本。
     history_pre_recorded: bool = False
     coalesced_messages: tuple = ()
+    # 旁白任务的模式（narrate / auto / redo / retract）；普通消息为空。见 runtime/narrator.py。
+    narrator_mode: str = ''
+    # 入口接收时刻，用来区分排队的旧消息与对已发送回复的后续回应。
+    received_at: float = 0.0
 
 
 @dataclass(frozen=True)

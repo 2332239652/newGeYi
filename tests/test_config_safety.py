@@ -105,14 +105,14 @@ class NormalSaveTest(_TempState):
 
 class OwnerIdsTest(unittest.TestCase):
     def test_dirty_owner_ids_do_not_raise(self):
-        cases = [None, 100000001, '100000001', [], [None, 100000001, 'abc'], {'a': 1}]
+        cases = [None, 1364901114, '1364901114', [], [None, 1364901114, 'abc'], {'a': 1}]
         for raw in cases:
             perms = Permissions({'owner_ids': raw}, owner_ids_env='')
             ids = perms._owner_set()             # 以前这里会 TypeError
             self.assertTrue(all(str(x).isdigit() for x in ids))
-        self.assertEqual(Permissions({'owner_ids': 100000001}, '')._owner_set(), {'100000001'})
-        self.assertEqual(Permissions({'owner_ids': ['100000001', 'abc']}, '')._owner_set(),
-                         {'100000001'})
+        self.assertEqual(Permissions({'owner_ids': 1364901114}, '')._owner_set(), {'1364901114'})
+        self.assertEqual(Permissions({'owner_ids': ['1364901114', 'abc']}, '')._owner_set(),
+                         {'1364901114'})
 
     def test_env_owners_are_merged(self):
         perms = Permissions({'owner_ids': None}, owner_ids_env='111，222')

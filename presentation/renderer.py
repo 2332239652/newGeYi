@@ -122,7 +122,7 @@ AT_TAG_RE = re.compile(r'\[(?:OP:at,id|CQ:at,qq)=([^,\]]+)[^\]]*\]')
 AT_CODE_RE = re.compile(r'\[(?:OP:at,id|CQ:at,qq)=([^,\]]+)((?:,[^\]]*)?)\]')
 # 输出侧：模型爱写 `【@123456】` / `【@某人】`，括号+数字对读者毫无意义
 AT_BRACKET_RE = re.compile(r'[\[【［]\s*@\s*([^\]】］\s]{1,40})\s*[\]】］]')
-# 输出侧：没括号的光杆 @数字（`@2309394954 我错了`）
+# 输出侧：没括号的光杆 @数字（`@1732011974 我错了`）
 AT_BARE_NUMBER_RE = re.compile(r'(?<![\w@])@(\d{5,12})(?!\d)')
 FENCE_RE = re.compile(r'```[\s\S]*?```|`[^`\n]+`')
 
@@ -257,7 +257,7 @@ def sanitize_religion(text: str) -> tuple[str, int]:
 
 
 # ===== 「把写稿备忘当台词发出去」检测（2026-11-01 线上实测）=====
-# 小群 957309761，一条 B 站愚人节剧情视频触发的**主动搭话**，模型把写给自己的提纲整段发了出去：
+# 小群 1894435455，一条 B 站愚人节剧情视频触发的**主动搭话**，模型把写给自己的提纲整段发了出去：
 #
 #     （或者顺着刚才聊的边狱话题发出来的），作为歌伊，可以结合愚人节剧情被创飞的梗、
 #     或者画风突变女仆卡戎/马娘那些离谱镜像世界来吐槽或搭话。
@@ -297,6 +297,83 @@ def looks_like_plan(text: str) -> str:
     if hit:
         return f'写稿口吻 {hit.group(0)[:24]!r}'
     return ''
+
+
+# ===== 「提示词规则回声」型思考泄露（2026-11-22 线上实例，骰主反馈）=====
+# 模型（线上是 gemini-3.8-flash，思考档 low，经中转站走 Anthropic 协议）偶发把思考过程当成回复的一部分发出来，
+# **整段是中文、没有换行、没有任何标记**，最后才是真正的台词：
+#
+#     进化？这个词听起来像是小精灵升级了一样。 某群友 调侃「歌伊进化了」，回一句俏皮的吐槽/反问即可。
+#     保持自然，30-50字，不当客服，不加多余空行，可以带个动作。 短句回应：「进化？说得人家像什么魔兽进阶了一样嘛……」
+#     加上表情包或语音？刚才没发过表情包，可以配一张。不发语音，语音需要克制。进化？听起来好像什么魔物进阶了一样……
+#
+# 它不是 <think>、不是【…】、不是「标签：」开头的提纲，所以上面几道（looks_like_plan / _strip_outline_draft /
+# strip_english_preamble）都认不出来。共同特征是**模型在复述提示词里的规则**（字数、不当客服、不换行、动作、立绘/语音要不要发、
+# 「回一句…即可」），而这些话歌伊作为角色永远不会说。用「规则回声」词表识别：
+#   · 强特征（出现一个就算）：不当客服 / 多余空行 / 违禁AI词 / 纯文本一段 / 语音需要克制 / 短句回应 / 检查要求 …
+#   · 弱特征（分 7 组，至少命中两组才算）：字数、格式、人设规则、动作规则、立绘语音规划、「回一句…即可」、转述对方的话再下指令。
+# 命中后先重问一次（runtime/app.py `_retry_if_meta_leak`），重问也漏就用 `salvage_meta_leak` 取最后一段台词，取不出来才整条不发。
+_META_STRONG_RE = re.compile(
+    r'不当客服|别当客服|多余空行|违禁(?:AI)?词|纯文本一段|语音需要克制|短句回应|检查要求|审查指令|不自称AI|一条一段')
+_META_WEAK_RES = (
+    re.compile(r'\d{2}\s*[-~～—到至]\s*\d{2}\s*字|字数(?:合适|适中|符合|够|控制)|约\s*\d+\s*字'),
+    re.compile(r'不换行|无换行|单段|不加[^。！？\n]{0,4}空行'),
+    re.compile(r'称呼用|自称用|保持自然|符合(?:人设|性格)'),
+    re.compile(r'可以带个?动作|带一个动作|动作一个|一个动作'),
+    re.compile(r'(?:立绘|表情包?|语音)[^。！？\n]{0,10}(?:不用|不需要|不发|克制|可以配|没发过|发过|强行|配一张)'),
+    re.compile(r'回(?:一)?句[^。！？\n]{0,14}(?:即可|就行|就好)|即可[。！]|拟定|草拟|定稿|草稿|构思'),
+    re.compile(r'别长篇大论|不用\s*Markdown|是否发(?:立绘|表情)|先保持文字|也可以加一个|可以来一个'),
+    re.compile(r'(?m)^[^\n「]{0,12}(?:调侃|吐槽|询问|问|说|发了)[^\n「]{0,4}「[^」\n]{2,40}」[，,]\s*(?:回|要|需要|应该|可以)'),
+)
+# 结构特征：编号 + 粗体小标题（「1.  **用户输入分析**：」），一条就算
+_META_NUMBERED_RE = re.compile(r'(?m)^\s*\d+\.\s+\*\*[^*\n]{2,30}\*\*\s*[:：]')
+_META_ANY_RES = (_META_STRONG_RE,) + _META_WEAK_RES + (_META_NUMBERED_RE,)
+_SENTENCE_RE = re.compile(r'[^。！？!?\n]*[。！？!?]+[」』”"]?|[^。！？!?\n]+')
+_META_QUOTE_LABEL_RE = re.compile(r'^\s*[^\s：:「]{1,8}[:：]\s*[「“]')
+
+
+def detect_meta_leak(text: str) -> str:
+    """这条输出里有没有「模型复述规则/计划」的思考泄露？命中返回原因，没命中返回空串。"""
+    body = str(text or '')
+    if len(body) < 12:
+        return ''
+    strong = _META_STRONG_RE.search(body)
+    if strong:
+        return f'规则回声 {strong.group(0)!r}'
+    numbered = _META_NUMBERED_RE.search(body)
+    if numbered:
+        return f'编号分析 {numbered.group(0).strip()[:20]!r}'
+    groups = [index for index, pattern in enumerate(_META_WEAK_RES) if pattern.search(body)]
+    if len(groups) >= 2:
+        return f'规则回声（{len(groups)} 组）'
+    return ''
+
+
+def salvage_meta_leak(text: str) -> str:
+    """从泄露的输出里取出最后那段真正的台词；取不出来返回空串（调用方整条不发）。
+
+    做法：把全文切成句子，找到**最后一句**带规则回声的，它后面的才是台词。
+    必须同时满足：至少 8 个汉字、自己不再带规则回声、不以列表符号开头。
+    台词被抄了两遍（先草拟、后定稿）时只留第一遍。
+    """
+    body = str(text or '').strip()
+    if not body:
+        return ''
+    sentences = [item for item in _SENTENCE_RE.findall(body) if item.strip()]
+    last = -1
+    for index, sentence in enumerate(sentences):
+        if any(pattern.search(sentence) for pattern in _META_ANY_RES) or _META_QUOTE_LABEL_RE.match(sentence):
+            last = index
+    if last < 0 or last >= len(sentences) - 1:
+        return ''
+    candidate = ''.join(sentences[last + 1:]).strip()
+    candidate = re.sub(r'^[\s\-*•·：:，,。]+', '', candidate).strip()
+    head = candidate[:12]
+    if len(head) >= 10 and candidate.count(head) >= 2:
+        candidate = candidate[:candidate.find(head, 1)].strip()
+    if len(re.findall(r'[\u4e00-\u9fff]', candidate)) < 8 or detect_meta_leak(candidate):
+        return ''
+    return candidate
 
 
 # 模型有强烈的「用括号写舞台提示」倾向。歌伊的（）动作描写是有意设计、要发出去的，
@@ -497,7 +574,7 @@ def op_codes_to_plain(text: str, names: dict | None = None) -> str:
     """把收到的码转成模型能看懂的标记（入参前清洗，OP 为主、兼容 CQ）。
 
     `@` 一律折成 **`@名字`**：一开始这里写的是 `【@<id>】`，等于把一串数字喂给模型，
-    模型照猫画虎，自己回复里也开始 `【@2309394954】`（2026-11-04 线上原话）。
+    模型照猫画虎，自己回复里也开始 `【@1732011974】`（2026-11-04 线上原话）。
     QQ 的 `[OP:at,id=…,name=…]` 本来就带昵称，没理由丢掉；
     实在没有昵称（少数协议端不上报）才退成 `@某用户`，绝不再吐数字。
     """
@@ -758,6 +835,18 @@ class Renderer:
                 return mask_other_ai_names(value, self.store, session, protected_re=protected_re)
             return value
 
+        # 规则回声型思考泄露（见 detect_meta_leak）：对原始输出判，优先取最后一段台词，取不出来才整条不发。
+        # runtime 通常已经先重问过一次；走到这里说明重问也漏了（或这条不能重问）。
+        meta_leak = detect_meta_leak(text) if self.config.get('meta_leak_guard_enabled', True) else ''
+        if meta_leak:
+            salvaged = salvage_meta_leak(text)
+            if salvaged:
+                logger.warning('已从思考泄露里取出台词（%s）：%r ← %r', meta_leak, salvaged[:60], text.strip()[:80])
+                text = salvaged
+            else:
+                logger.warning('回复整条都是规则复述/思考过程，整条不发（%s）：%r', meta_leak, text.strip()[:160])
+                fallback_text = str(self.config.get('reply_audit_fallback', '') or '').strip()
+                return RenderedReply(text=escape_message_text(_mask_text(fallback_text))) if fallback_text else None
         # 写稿备忘/提纲（模型把「给自己的备忘」当台词说了）：整条不发。
         # 必须放在所有清洗**之前**，对原始输出判——清洗之后它就不是这个形状了。
         plan_leak = looks_like_plan(text)
@@ -853,7 +942,7 @@ class Renderer:
         text = OP_TAG_RE.sub(' ', text)
         text = CQ_TAG_RE.sub(' ', text)
         # 模型会把「@某人」写成【@数字】——她是照着上下文里 `【@<id>】` 的旧格式学的
-        # （2026-11-04 线上原话：`【@2309394954】我刚才明明讲了流血电弧…`）。
+        # （2026-11-04 线上原话：`【@1732011974】我刚才明明讲了流血电弧…`）。
         # 数字对群里读者没有意义，所以这里统一收口：
         #   @到当前发言人 → 他的昵称；不认识的人 → @某用户；括号一律去掉。
         source = text

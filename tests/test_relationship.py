@@ -18,6 +18,7 @@ import unittest
 _SCRATCH = tempfile.mkdtemp(prefix='geyi_relationship_tests_')
 os.environ['GEYI_DATA_DIR'] = _SCRATCH
 
+from newGeYi.tests._shipped import requires_full_worldbook  # noqa: E402
 from newGeYi.memory.worldbook import WorldbookService  # noqa: E402
 from newGeYi.models import IncomingMessage, SessionKey  # noqa: E402
 from newGeYi.relationship import state as S  # noqa: E402
@@ -26,7 +27,7 @@ from newGeYi.relationship.stages import (EVENTS, MAX_STAGE, STAGE_NAMES,  # noqa
                                          audit_overstep, build_relation_block)
 
 BOT = 'hash'
-OWNER = '100000001'
+OWNER = '1364901114'
 USER = '1000000002'
 DAY = 86400.0
 
@@ -79,12 +80,54 @@ class StateMachineTest(unittest.TestCase):
         again = S.apply_delta(rel, 2, 'care', at_day(1), p).applied
         self.assertEqual(again, 2.0)
 
+    def test_default_limit_allows_two_discounted_high_quality_repeats(self):
+        rel = S.Relation('u')
+        now = at_day(0)
+        gains = [S.apply_delta(rel, delta, 'care', now, self.p).applied for delta in (1, 2, 2, 3)]
+        self.assertEqual(gains, [1.0, 2.0, 2.0, 3.0])
+        rel = S.Relation.from_row('u', rel.to_row())
+
+        self.assertEqual(S.apply_delta(rel, 1, 'care', now, self.p).applied, 0.0)
+        self.assertEqual(S.apply_delta(rel, 2, 'care', now, self.p).applied, 1.0)
+        self.assertEqual(S.apply_delta(rel, 1, 'care', now, self.p).applied, 0.0)
+        self.assertEqual(S.apply_delta(rel, 3, 'care', now, self.p).applied, 1.5)
+        out = S.apply_delta(rel, 3, 'care', now, self.p)
+        self.assertEqual((out.applied, out.note), (0.0, 'diminished'))
+        self.assertEqual(rel.tag_counts, {'care': 6})
+
+        self.assertEqual(S.apply_delta(rel, 2, 'care', at_day(1), self.p).applied, 2.0)
+        self.assertEqual(rel.tag_counts, {'care': 1})
+
+    def test_discounted_repeats_respect_stage_factor_global_diminishing_and_caps(self):
+        now = at_day(0)
+        rel = S.Relation('u', affection=120.0, stage=3, last_day=S.day_key(now),
+                         gain_today=11.0, tag_counts={'care': 4, 'share': 2}, locked_until=now + 1)
+        locked = S.apply_delta(rel, 2, 'care', now, self.p)
+        self.assertEqual((locked.applied, locked.note), (0.0, 'locked'))
+        self.assertEqual(rel.tag_counts['care'], 4)
+
+        fifth = S.apply_delta(rel, 2, 'care', now + 1, self.p)
+        self.assertAlmostEqual(fifth.applied, 2 * 0.9 * 0.75 * 0.5)
+        sixth = S.apply_delta(rel, 3, 'care', now + 2, self.p)
+        self.assertAlmostEqual(sixth.applied, 0.325)
+        self.assertEqual(rel.gain_today, self.p.daily_cap[3])
+
+    def test_presence_has_no_discounted_slots(self):
+        now = at_day(0)
+        rel = S.Relation('u', last_day=S.day_key(now), tag_counts={'presence': 4})
+        self.assertEqual(S.apply_delta(rel, 2, 'presence', now, self.p).applied, 0.0)
+        self.assertEqual(rel.tag_counts['presence'], 4)
+
     def test_tag_daily_limit_is_configurable(self):
         p = S.params_from_config({'galgame_tag_daily_limit': 1})
         self.assertEqual(p.tag_daily_limit, 1)
         rel = S.Relation('u')
         self.assertEqual(S.apply_delta(rel, 2, 'care', at_day(0), p).applied, 2.0)
         self.assertEqual(S.apply_delta(rel, 2, 'care', at_day(0) + 1, p).applied, 0.0)
+        p = S.params_from_config({'galgame_tag_daily_limit': 5})
+        rel = S.Relation('u')
+        gains = [S.apply_delta(rel, 2, 'care', at_day(0), p).applied for _ in range(6)]
+        self.assertEqual(gains, [2.0, 2.0, 2.0, 2.0, 2.0, 0.0])
         # 脏值回默认
         for bad in (0, 99, 'x', None):
             self.assertEqual(
@@ -131,13 +174,22 @@ class StateMachineTest(unittest.TestCase):
         S.complete_event(rel, 'E', at_day(1), self.p)
         self.assertEqual(rel.stage, 3)
 
-    def test_event_gate_blocks_stage_4_until_event_done(self):
-        rel = S.Relation('u', affection=189.0, stage=3, days_active=30)
-        S.apply_delta(rel, 2, 'care', at_day(0), self.p)
-        S.apply_delta(rel, 2, 'share', at_day(0) + 1, self.p)
+    def test_stage_4_at_170_requires_ten_days_and_event_f(self):
+        now = at_day(0)
+        rel = S.Relation('u', affection=169.5, stage=3, days_active=9,
+                         last_day=S.day_key(now), tag_counts={'care': 4})
+        fifth = S.apply_delta(rel, 3, 'care', now, self.p)
+        self.assertEqual(fifth.applied, 0.5)
+        self.assertEqual(rel.affection, 170.0)
         self.assertEqual(rel.stage, 3)
-        self.assertEqual(rel.flags.get('pending_event'), 'F')
-        self.assertLessEqual(rel.affection, self.p.thresholds[4] + 1e-9)   # 不存分
+        self.assertFalse(rel.flags.get('pending_event'))
+
+        waiting = S.apply_delta(rel, 2, 'share', at_day(1), self.p)
+        self.assertEqual(waiting.event_started, 'F')
+        self.assertEqual(rel.affection, 170.0)
+        self.assertEqual(rel.days_active, 10)
+        self.assertEqual(rel.stage, 3)
+
         S.complete_event(rel, 'F', at_day(1), self.p)
         self.assertEqual(rel.stage, 4)
         self.assertEqual(rel.flags.get('pending_event'), '')
@@ -230,7 +282,7 @@ class RepeatGuardTest(unittest.TestCase):
 
     def test_long_paraphrase_same_minute_still_caught(self):
         now = 1_700_000_000.0
-        text = '平静的生活连烦恼也是这样平静啊！示例地点的生活真是美好呢，歌伊。'
+        text = '平静的生活连烦恼也是这样平静啊！清泉镇的生活真是美好呢，歌伊。'
         self.assertTrue(S.is_repeat(text, [(text + '！', now - 120)],
                                     self.sim, window_seconds=1800, now=now))
 
@@ -404,7 +456,8 @@ class ServiceTest(unittest.TestCase):
         from newGeYi.runtime.app import Runtime
         self.rt = Runtime()
         self.rt.config.update({'galgame_enabled': True, 'galgame_shadow': False,
-                               'worldbook_enabled': True, 'galgame_owner_exempt': True, 'owner_ids': [OWNER]})
+                               'worldbook_enabled': True, 'galgame_owner_exempt': True,
+                               'galgame_exempt_ids': [OWNER]})
         self.rt.prompt_builder.set_role_prompt('你是歌伊，测试人设。')
         self.svc = self.rt.relationship
         self.svc.worldbook = self.rt.worldbook = self.rt.prompt_builder.worldbook = _wb([
@@ -505,10 +558,10 @@ class ServiceTest(unittest.TestCase):
         self.svc.mark_impression_done(self.session)
         self.assertNotIn('刚刚进入新的阶段', self.svc.curator_hint(self.session))
 
-    def test_event_is_injected_then_completed_by_judge(self):
+    def test_threshold_injects_thunder_event(self):
         self.svc.force_stage(self.uid, 3)
         rel = self.svc.load(self.uid)
-        rel.affection, rel.days_active = 189.0, 30
+        rel.affection, rel.days_active = 170.0, 10
         rel.flags['event_F_done'] = False
         self.svc.save(rel)
         self._turn('在呢，今天过得怎么样', now=at_day(0), verdict=self._v(2, 'care', 1))
@@ -517,10 +570,7 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(rel.flags.get('pending_event'), 'F')
         block = self.svc.block_for(make_msg('嗯', sender_id=self.uid))
         self.assertIn(EVENTS['F']['guide'][:12], block)
-        self._turn('后来呢，然后他就一直没回来了吗', now=at_day(1), verdict=self._v(1, 'care', 1, event_done=True))
-        rel = self.svc.load(self.uid)
-        self.assertTrue(rel.flags.get('event_F_done'))
-        self.assertEqual(rel.flags.get('pending_event'), '')
+        self.assertFalse(rel.flags.get('event_F_done'))
 
     def test_prompt_contains_relation_block_and_hides_secret_until_unlocked(self):
         pb = self.rt.prompt_builder
@@ -540,7 +590,7 @@ class ServiceTest(unittest.TestCase):
 
     def test_owner_gets_no_relation_block_but_sees_secrets(self):
         pb = self.rt.prompt_builder
-        msg = make_msg('你有哥哥吗', sender_id=OWNER, name='测试管理员')
+        msg = make_msg('你有哥哥吗', sender_id=OWNER, name='歌靡')
         text = pb.build(msg)[0]['content']
         self.assertNotIn('【此刻你与对方的关系', text)
         self.assertIn('失踪', text)
@@ -563,6 +613,36 @@ class ServiceTest(unittest.TestCase):
         self.assertIn('哥哥', ' '.join(recent))
         hits = self.rt.worldbook.lookup(msg.text, recent=recent, stage=3, scope='private')
         self.assertTrue(any('失踪' in h for h in hits), f'追问应当继承前文命中深层条目: {hits}')
+
+    def test_pending_thunder_excludes_vague_before_ranking_and_link_expansion(self):
+        self.svc.force_stage(self.uid, 3)
+        rel = self.svc.load(self.uid)
+        rel.flags['pending_event'] = 'F'
+        self.svc.save(rel)
+        self.rt.config['worldbook_max_entries'] = 1
+        self.svc.worldbook = self.rt.worldbook = self.rt.prompt_builder.worldbook = _wb([
+            {'id': 'origin-vague', 'keywords': ['家乡'], 'content': '不该绕回来的含糊身世。',
+             'max_stage': 3, 'scope': 'both'},
+            {'id': 'safe-origin', 'keywords': ['家乡'], 'content': '安全的家乡回应。',
+             'links': ['origin-vague'], 'max_stage': 3, 'scope': 'both'},
+        ])
+
+        msg = make_msg('你家乡在哪里？', sender_id=self.uid)
+        prompt = self.rt.prompt_builder.build(msg)[0]['content']
+        self.assertIn('安全的家乡回应', prompt, '排除含糊条目后应由下一候选补位')
+        self.assertNotIn('含糊身世', prompt, 'origin-vague 不能经直接命中或 links 绕回')
+
+    def test_pending_thunder_does_not_relax_stage_or_scope_gates(self):
+        wb = _wb([
+            {'id': 'stage-secret', 'keywords': ['家乡'], 'content': '阶段门后的私密细节。',
+             'min_stage': 4, 'scope': 'private'},
+            {'id': 'private-secret', 'keywords': ['家乡'], 'content': '不可进群的私密细节。',
+             'scope': 'private'},
+        ])
+        private = wb.lookup('家乡在哪', stage=3, scope='private')
+        group = wb.lookup('家乡在哪', stage=5, scope='group')
+        self.assertFalse(any('阶段门后' in item for item in private))
+        self.assertFalse(any('私密细节' in item for item in group))
 
     def test_topic_only_consumed_when_spoken_and_stops_reinjecting(self):
         pb = self.rt.prompt_builder
@@ -636,7 +716,7 @@ class ServiceTest(unittest.TestCase):
         self.assertIn('朋友', self.svc.describe(self.uid))
 
     def test_story_mode_toggle_and_prompt_injection(self):
-        msg = make_msg('跟我讲讲示例地点', sender_id=self.uid)
+        msg = make_msg('跟我讲讲清泉镇', sender_id=self.uid)
         # 开启前：日常模式，不注入【剧情探索模式】
         sys_before = self.rt.prompt_builder.build(msg)[0]['content']
         self.assertNotIn('【剧情探索模式', sys_before)
@@ -659,34 +739,392 @@ class ServiceTest(unittest.TestCase):
         self.assertNotIn('【剧情探索模式', self.rt.prompt_builder.build(msg)[0]['content'])
 
 
+@requires_full_worldbook
 class ShippedWorldbookTest(unittest.TestCase):
-    """公开世界书示例验证加载、关联扩展和私聊阶段限制。"""
+    """随插件发布的 data/worldbook.json：防止以后手滑把深层设定写成"所有人可见"。"""
 
     @classmethod
     def setUpClass(cls):
         path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                             'data', 'worldbook.json')
-        with open(path, 'r', encoding='utf-8') as stream:
-            cls.entries = json.load(stream)['entries']
+        with open(path, 'r', encoding='utf-8') as f:
+            cls.raw = json.load(f)['entries']
         cls.wb = WorldbookService(path)
 
+    def test_rain_alone_does_not_recall_childhood_trauma(self):
+        hits = self.wb.lookup('外面打雷了，你也怕雷吗？', stage=4, scope='private')
+        self.assertTrue(any('数雷声' in line for line in hits))
+        self.assertFalse(any('地下室' in line for line in hits))
+        hits = self.wb.lookup('童年遇袭时在地下室的事，你还记得吗？', stage=4, scope='private')
+        self.assertTrue(any('说不清当年的天气' in line for line in hits))
+
+    def test_trauma_and_internship_are_private_high_stage_material(self):
+        hits = self.wb.lookup('地下室，打雷时你会数雷吗？', stage=4, scope='private')
+        self.assertTrue(any('念珠' in line for line in hits))
+        for stage, scope in ((3, 'private'), (5, 'group')):
+            hits = self.wb.lookup('地下室，打雷时你会数雷吗？', stage=stage, scope=scope)
+            self.assertFalse(any('念珠' in line for line in hits))
+            hits = self.wb.lookup('猎人小队那阵子实习有什么趣事？', stage=stage, scope=scope)
+            self.assertFalse(any('肉干' in line for line in hits))
+        hits = self.wb.lookup('猎人小队那阵子实习有什么趣事？', stage=4, scope='private')
+        self.assertTrue(any('肉干' in line for line in hits))
+
     def test_ids_unique_and_all_entries_load(self):
-        ids = [entry['id'] for entry in self.entries]
+        ids = [e['id'] for e in self.raw]
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(len(self.wb.entries), len(ids))
+        self.assertEqual(len(self.wb.entries), len(self.raw))
 
-    def test_related_entry_loads_in_story_mode(self):
-        normal = self.wb.lookup('示例主题', stage=0, scope='group', max_entries=1)
-        story = self.wb.lookup('示例主题', stage=0, scope='group', story_mode=True)
-        self.assertIn('世界书公开示例。', normal)
-        self.assertNotIn('故事模式关联条目示例。', normal)
-        self.assertIn('故事模式关联条目示例。', story)
+    def test_content_fits_its_budget(self):
+        for e in self.raw:
+            limit = e.get('max_chars') or 800
+            self.assertLessEqual(len(e['content']), limit, e['id'])
 
-    def test_private_entry_only_loads_for_eligible_private_stage(self):
-        private = '仅在指定私聊阶段可用的示例。'
-        for stage, scope in ((0, 'private'), (3, 'group')):
-            self.assertNotIn(private, self.wb.lookup('示例主题', stage=stage, scope=scope))
-        self.assertIn(private, self.wb.lookup('示例主题', stage=3, scope='private'))
+    def test_personal_secrets_are_stage_gated_and_private_only(self):
+        deep = ('村子', '废墟', '冒险家考核', '发誓要复仇')      # 身世层：心动(4)才开放
+        family = ('哥哥', '逐影')                           # 家人层：心动(4)才开放
+        for e in self.raw:
+            if e.get('max_stage') is not None and e.get('min_stage') is None:
+                continue                      # "含糊版本"本来就是给陌生人看的
+            if any(w in e['content'] for w in deep):
+                self.assertGreaterEqual(e.get('min_stage') or 0, 4, f'{e["id"]} 泄露了身世')
+                self.assertEqual(e.get('scope'), 'private', e['id'])
+            elif any(w in e['content'] for w in family):
+                self.assertGreaterEqual(e.get('min_stage') or 0, 4, f'{e["id"]} 泄露了家人')
+                self.assertEqual(e.get('scope'), 'private', e['id'])
+
+    def test_real_name_never_invented_and_no_removed_character(self):
+        blob = ' '.join(e['content'] for e in self.raw)
+        self.assertNotIn('阿骨', blob)
+        self.assertIn('真名', blob)
+        self.assertIn('月白', blob)
+        self.assertIn('骷髅', blob)
+        self.assertIn('支部长', blob)
+
+    def test_vague_entries_do_not_leak(self):
+        for e in self.raw:
+            if e.get('max_stage') is not None and e.get('min_stage') is None:
+                for w in ('逐影', '村子被', '废墟', '失踪', '复仇', '冒险家'):
+                    if e['id'].startswith('origin-vague'):
+                        self.assertNotIn(w, e['content'], e['id'])
+
+    def test_vague_entry_deflects_but_never_denies_family(self):
+        """真模型验收发现：陌生阶段被问"有哥哥吗"她会答"没有"——那是撒谎，后面揭晓会自相矛盾。"""
+        vague = next(e for e in self.raw if e['id'] == 'origin-vague')
+        self.assertIn('不会说「没有」', vague['content'])
+        self.assertIn('哥哥', vague['keywords'])
+        hits = self.wb.lookup('你有哥哥吗', stage=0, scope='private')
+        self.assertTrue(any('不会说「没有」' in h for h in hits))
+
+    def test_no_software_wording(self):
+        for e in self.raw:
+            for w in ('程序', '代码', '服务器', '数据库', '语言模型', 'AI', '接口', '法器'):
+                self.assertNotIn(w, e['content'], f'{e["id"]} 出现「{w}」')
+
+    def test_trpg_and_cross_world_entries_hit_cleanly(self):
+        tech = ' '.join(self.wb.lookup('你们那有手机吗？你是怎么跟我们聊天的', stage=0, scope='group'))
+        self.assertIn('跨界线路', tech)
+        dice = ' '.join(self.wb.lookup('歌伊今天骰运怎么这么差，又出大失败了', stage=0, scope='group'))
+        self.assertIn('叛逆期', dice)
+        coc = ' '.join(self.wb.lookup('刚才跑团过理智检定掉san直接撕卡了', stage=0, scope='group'))
+        self.assertIn('净化术', coc)
+        fortune = ' '.join(self.wb.lookup('今天今日运势好低啊', stage=0, scope='group'))
+        self.assertIn('晨祷', fortune)
+
+    def test_credentials_staff_and_currency_entries_hit_cleanly(self):
+        """2026-11-22 新增：圣职证书、外派注册证、法杖、货币换算——被问到才出，群友闲聊不误触。"""
+        def ids(query, stage=0, scope='private'):
+            return [h['id'] for h in self.wb.inspect_lookup(
+                query, stage=stage, scope=scope, is_group=(scope == 'group'))]
+
+        self.assertIn('town-academy-cert', ids('你的圣职证书是几级的？'))
+        self.assertIn('town-academy-cert', ids('你是怎么拿到教会认证的？', scope='group'))
+        cert = next(e for e in self.raw if e['id'] == 'town-academy-cert')
+        self.assertIn('三级水准', cert['content'])
+        self.assertIn('work-dispatch-permit', ids('你能加入三级小队出外勤吗', stage=2, scope='group'))
+        self.assertIn('work-dispatch-permit', ids('你有外派注册证吗'))
+        self.assertIn('gear-lapis-staff', ids('法杖能提升粒子输出吗', stage=3))
+        money = ' '.join(h['content'] for h in self.wb.inspect_lookup('一金币等于几铜币？'))
+        self.assertIn('10 铜币等于 1 金币', money)
+        self.assertIn('world-currency', ids('一天工钱大概多少钱？', scope='group'))
+        for query, bad in (
+            ('我今天工资发了好多', 'world-currency'),
+            ('这个游戏金币怎么刷', 'world-currency'),
+            ('我花钱买了个奶茶', 'world-currency'),
+            ('我刚拿到了驾照证书', 'town-academy-cert'),
+            ('我在公司注册了新账号', 'work-dispatch-permit'),
+            ('我今天打游戏装备掉了', 'gear-lapis-staff'),
+        ):
+            self.assertNotIn(bad, ids(query, scope='group'), query)
+
+    def test_adventurer_guild_entries_hit_cleanly(self):
+        """2026-11-22 新增：冒险家协会的松散与服务、公会和协会之间的较劲——问到才出，现代闲聊不误触。"""
+        def ids(query, stage=0, scope='private'):
+            return [h['id'] for h in self.wb.inspect_lookup(
+                query, stage=stage, scope=scope, is_group=(scope == 'group'))]
+
+        self.assertIn('world-adventurers-loose', ids('冒险家协会和猎人公会有什么区别？'))
+        self.assertIn('world-adventurers-loose', ids('冒险家协会有评级服务吗', stage=2, scope='group'))
+        self.assertIn('guild-adventurer-rivalry', ids('猎人为什么看不起冒险家？', scope='group'))
+        self.assertIn('guild-adventurer-rivalry', ids('你们猎人和冒险家是不是不对付', stage=3))
+        rivalry = next(e for e in self.raw if e['id'] == 'guild-adventurer-rivalry')
+        self.assertIn('较劲', rivalry['content'])
+        for query, bad in (
+            ('我在游戏里接悬赏任务', 'world-adventurers-loose'),
+            ('我最近作息很散漫', 'guild-adventurer-rivalry'),
+            ('我觉得自己有点死板', 'guild-adventurer-rivalry'),
+            ('今天公司的人情味好重', 'guild-adventurer-rivalry'),
+        ):
+            self.assertNotIn(bad, ids(query, scope='group'), query)
+
+    def test_story_mode_expands_worldbook_cluster_and_commands(self):
+        # 日常模式最多 3 条；剧情探索模式自动按 links 一跳/二跳展开到最多 6 条
+        normal_hits = self.wb.lookup('跟我讲讲清泉镇吧', stage=0, scope='private', story_mode=False)
+        story_hits = self.wb.lookup('跟我讲讲清泉镇吧', stage=0, scope='private', story_mode=True)
+        self.assertLessEqual(len(normal_hits), 3)
+        self.assertGreater(len(story_hits), len(normal_hits))
+        self.assertLessEqual(len(story_hits), 6)
+        joined_story = ' '.join(story_hits)
+        self.assertIn('泉边星', joined_story)
+        self.assertIn('麦穗面包坊', joined_story)
+        self.assertIn('面包屑', joined_story)
+        # 哪怕在剧情模式下，低阶段仍然绝不泄露深层身世
+        stranger_story = ' '.join(self.wb.lookup('你有哥哥吗？你的父母呢？', stage=0, scope='private', story_mode=True))
+        for w in ('逐影', '废墟', '发誓要复仇', '冒险家考核'):
+            self.assertNotIn(w, stranger_story)
+
+    def test_stranger_cannot_extract_secrets_by_any_probe(self):
+        for q in ('你有哥哥吗', '你的父母呢', '你的身世', '你小时候的事', '你的村子怎么了', '哥哥为什么复仇',
+                  '逐影是谁'):
+            for stage in (None, 0, 1, 2, 3):
+                hits = self.wb.lookup(q, stage=stage, scope='private')
+                joined = ' '.join(hits)
+                for w in ('废墟', '失踪', '冒险家考核', '发誓要复仇'):
+                    self.assertNotIn(w, joined, f'{q!r} @stage={stage}')
+            for stage in (None, 0, 1, 2, 3):
+                joined = ' '.join(self.wb.lookup(q, stage=stage, scope='private'))
+                self.assertNotIn('逐影', joined, f'{q!r} @stage={stage}')
+        always = ' '.join(self.wb.always_entries(stage=0, scope='private'))
+        self.assertNotIn('哥哥', always)
+        self.assertNotIn('逐影', always)
+
+    def test_common_questions_hit_something(self):
+        for q in ('什么是粒子', '讲讲天灾', '你喜欢吃什么', '你是哪里人', '猎人是怎么分级的',
+                  '你们那有手机吗', '今天打雷了好怕'):
+            self.assertTrue(self.wb.lookup(q, stage=0, scope='private'), q)
+
+    def test_topic_pool_covers_each_stage(self):
+        for stage in range(6):
+            self.assertTrue(self.wb.topics(stage=stage, scope='private'), stage)
+
+    def test_group_and_stage2_family_queries_have_guidance_without_leaking_village(self):
+        for q in ('歌伊你有哥哥吗？', '你父母呢？', '你老家是哪里的？', '你是孤儿吗？'):
+            group_hits = self.wb.lookup(q, stage=None, scope='group')
+            self.assertTrue(any('不会说「没有」' in h for h in group_hits), f'群聊漏防线: {q}')
+        for q in ('你父母呢？', '你小时候住哪？', '你有哥哥吗？'):
+            hits = self.wb.lookup(q, stage=3, scope='private')
+            self.assertTrue(any('不会说「没有」' in h for h in hits), q)
+            self.assertFalse(any('逐影' in h or '废墟' in h for h in hits), q)
+
+    def test_reunion_is_available_only_in_stage_five_private_chat(self):
+        for stage, scope in ((4, 'private'), (5, 'group'), (5, 'private')):
+            hits = self.wb.lookup('你和哥哥逐影后来是怎么重逢相认的？', stage=stage, scope=scope,
+                                  story_mode=True)
+            self.assertEqual(stage == 5 and scope == 'private',
+                             any('先通过书信确认彼此平安' in h for h in hits))
+            self.assertFalse(any('吃饭了吗？' in h for h in hits))
+            followup = self.wb.lookup('那后来见了面呢？他说了什么？',
+                                      recent=['你和哥哥是怎么相认的？'], stage=stage, scope=scope)
+            self.assertEqual(stage == 5 and scope == 'private', any('吃饭了吗？' in h for h in followup))
+
+    def test_followup_and_links_work_on_shipped_worldbook(self):
+        followup = self.wb.lookup('那后来呢？详细说说', recent=['你有哥哥吗'], stage=4, scope='private')
+        self.assertTrue(any('逐影' in h for h in followup))
+        self.assertTrue(any('废墟' in h for h in followup))
+        yuebai_followup = self.wb.lookup('她平时喜欢干嘛呀', recent=['月白是谁呀'], stage=2, scope='private')
+        self.assertTrue(any('巨弓' in h for h in yuebai_followup))
+
+    def test_everyday_chat_noise_does_not_false_trigger(self):
+        noisy = (
+            '我今天怪累的，先去洗个澡',
+            '刚才上海那边下雨了，海风挺大',
+            '我手机没电了，充会儿电',
+            '我今天吃了个汉堡，晚饭还没着落',
+            '我家小猫今天吐毛球了',
+            '这款游戏的技能树点错了',
+            '今天学习了好久的高数，头都大了',
+            '我刚完成了一个任务，好爽',
+            '我崇拜的大神今天更新了',
+            '今天穿的这件T恤有点大',
+        )
+        for q in noisy:
+            self.assertEqual(self.wb.lookup(q, stage=0, scope='group'), [], f'日常闲聊误触发: {q}')
+
+    def test_topic_switch_cuts_off_stale_recent_context_even_in_story_mode(self):
+        # 切换新强关键词话题时（即使带「跟我讲讲」且在剧情模式下），不应把旧话题硬拖进来
+        hits = self.wb.inspect_lookup(
+            '跟我讲讲麦穗面包坊吧',
+            recent=['什么是天灾？', '天灾是五十年一遇的巨型灾害……'],
+            stage=2,
+            scope='private',
+            story_mode=True,
+        )
+        ids = [h['id'] for h in hits]
+        self.assertIn('town-bakery', ids)
+        self.assertNotIn('world-disaster', ids)
+        self.assertNotIn('lore-abyss', ids)
+
+        # 多轮历史里先聊了粒子，后切换到月白，再追问「那后来呢」只应聚焦最近锚点，不应把 4 轮前的粒子拖回来
+        anchor_hits = self.wb.inspect_lookup(
+            '她平时常来镇上吗？',
+            recent=['什么是粒子？', '粒子是构成生命的能量……', '月白是谁呀？', '月白是我的挚友，一只超可爱的白猫娘猎人～'],
+            stage=2,
+            scope='private',
+            story_mode=False,
+        )
+        anchor_ids = [h['id'] for h in anchor_hits]
+        self.assertIn('friend-yuebai', anchor_ids)
+        self.assertNotIn('world-particles', anchor_ids)
+
+    def test_pronoun_gender_routing_blocks_cross_npc_leakage(self):
+        # 问女性代词「她」绝不误拉男性条目（哥哥），问男性代词「他」绝不误拉女性条目（月白）
+        she_hits = self.wb.inspect_lookup(
+            '她多大了，性格怎么样？',
+            recent=['月白是谁呀？'],
+            stage=3,
+            scope='private',
+        )
+        she_ids = [h['id'] for h in she_hits]
+        self.assertIn('friend-yuebai', she_ids)
+        self.assertNotIn('origin-brother', she_ids)
+
+        he_hits = self.wb.inspect_lookup(
+            '他现在在哪里工作呀？',
+            recent=['你有哥哥吗？'],
+            stage=4,
+            scope='private',
+        )
+        he_ids = [h['id'] for h in he_hits]
+        self.assertIn('origin-brother', he_ids)
+        self.assertNotIn('friend-yuebai', he_ids)
+        self.assertNotIn('friend-yuebai-worry', he_ids)
+
+    def test_direct_hits_outrank_link_expansion_and_new_noise_blocked(self):
+        # 同一句同时问两个明确设定时，直接命中必须排在一跳 link 之前，不被关联图谱挤出前 3
+        hits = self.wb.inspect_lookup(
+            '讲讲粒子和麦穗面包坊',
+            stage=0,
+            scope='private',
+            story_mode=False,
+        )
+        ids = [h['id'] for h in hits]
+        self.assertIn('world-particles', ids)
+        self.assertIn('town-bakery', ids)
+
+        extra_noisy = (
+            '这个特效的粒子特效太炫了，显卡要烧了',
+            '搬家今天去当苦力搬了一下午箱子',
+            '我们学校学生会和行业协会今天开会',
+            '这本小说世界观设定好宏大，这番剧也好看',
+            '今晚打公会战刷副本太坐牢了',
+        )
+        for q in extra_noisy:
+            self.assertEqual(self.wb.lookup(q, stage=0, scope='group'), [], f'现代语境误触发: {q}')
+
+
+class WorldbookTrustedRetrievalTest(unittest.TestCase):
+    def test_trusted_short_followup_precedes_pure_bm25_but_explicit_new_entity_wins(self):
+        wb = _wb([
+            {'id': 'friend-yuebai', 'keywords': ['月白'],
+             'content': '月白是住在镇上的猫娘猎人，平时喜欢甜点。'},
+            {'id': 'bm25-habit', 'keywords': ['独立词条'],
+             'content': '平时喜欢什么呀，这里把问题原话重复两次：平时喜欢什么呀。'},
+            {'id': 'new-town', 'keywords': ['清泉镇'], 'content': '清泉镇是一座安静的小镇。'},
+        ])
+
+        followup = wb.inspect_lookup(
+            '平时喜欢什么呀？', recent=['月白是谁呀？'], max_entries=3,
+            stage=2, scope='private',
+        )
+        ids = [hit['id'] for hit in followup]
+        self.assertEqual(ids[0], 'friend-yuebai', f'可信话题应先于偶然 BM25：{followup}')
+        self.assertIn('bm25-habit', ids)
+        self.assertEqual(followup[0]['source'], 'context_keyword')
+
+        switched = wb.inspect_lookup(
+            '清泉镇在哪里？', recent=['月白是谁呀？'], max_entries=3,
+            stage=2, scope='private',
+        )
+        self.assertEqual([hit['id'] for hit in switched], ['new-town'])
+
+        comparison = wb.inspect_lookup(
+            '那清泉镇和它有什么区别？', recent=['月白是谁呀？'], max_entries=3,
+            stage=2, scope='private',
+        )
+        comparison_ids = [hit['id'] for hit in comparison]
+        self.assertEqual(comparison_ids[0], 'new-town', '当前明确实体保持优先')
+        self.assertIn('friend-yuebai', comparison_ids, '比较桥接仍保留上文话题')
+
+    def test_group_you_alone_cannot_open_weak_or_bm25_entries(self):
+        wb = _wb([
+            {'id': 'weak-food', 'keywords': [], 'weak_keywords': ['饭'],
+             'content': '歌伊平时喜欢吃饭。'},
+            {'id': 'bm25-food', 'keywords': ['独立词条'], 'content': '你喜欢吃饭吗？'},
+        ])
+        query = '你喜欢吃饭吗？'
+        no_target = wb.inspect_lookup(
+            query, stage=0, scope='group', is_group=True, current_speaker_id='bob',
+        )
+        self.assertEqual(no_target, [])
+
+        mentioned = wb.inspect_lookup(
+            query, stage=0, scope='group', is_group=True, current_speaker_id='bob',
+            mentioned_bot=True,
+        )
+        self.assertIn('weak-food', [hit['id'] for hit in mentioned])
+
+        explicit_entity = wb.inspect_lookup(
+            '你在清泉镇喜欢吃饭吗？', stage=0, scope='group', is_group=True,
+            current_speaker_id='bob',
+        )
+        self.assertIn('weak-food', [hit['id'] for hit in explicit_entity])
+
+        explicit_world = wb.inspect_lookup(
+            '你们那边的人喜欢吃饭吗？', stage=0, scope='group', is_group=True,
+            current_speaker_id='bob',
+        )
+        self.assertIn('weak-food', [hit['id'] for hit in explicit_world])
+
+        private = wb.inspect_lookup(query, stage=0, scope='private')
+        self.assertIn('weak-food', [hit['id'] for hit in private], '私聊沿用原有承接规则')
+
+    def test_group_recent_context_uses_speaker_and_paired_bot_reply(self):
+        wb = _wb([
+            {'id': 'friend-yuebai', 'keywords': ['月白'],
+             'content': '月白是白猫娘猎人，平时喜欢甜点。'},
+        ])
+        recent = [
+            {'role': 'user', 'sender_id': 'alice', 'content': '月白是谁呀？'},
+            {'role': 'assistant', 'reply_to_sender_id': 'alice', 'content': '月白是白猫娘猎人。'},
+        ]
+        other_speaker = wb.inspect_lookup(
+            '她平时喜欢什么呀？', recent=recent, stage=0, scope='group',
+            is_group=True, current_speaker_id='bob',
+        )
+        self.assertNotIn('friend-yuebai', [hit['id'] for hit in other_speaker])
+
+        reply_from_same_speaker = wb.inspect_lookup(
+            '她平时喜欢什么呀？', recent=recent, stage=0, scope='group',
+            is_group=True, current_speaker_id='alice',
+        )
+        self.assertIn('friend-yuebai', [hit['id'] for hit in reply_from_same_speaker])
+
+    def test_legacy_string_recent_is_still_supported(self):
+        wb = _wb([
+            {'id': 'friend-yuebai', 'keywords': ['月白'],
+             'content': '月白是白猫娘猎人。'},
+        ])
+        hits = wb.lookup('她平时喜欢做什么呀？', recent=['月白是谁呀？'], scope='private')
+        self.assertTrue(any('月白' in line for line in hits))
 
 
 class DiminishingTest(unittest.TestCase):

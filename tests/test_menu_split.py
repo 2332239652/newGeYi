@@ -80,9 +80,54 @@ class MenuSplitTest(unittest.TestCase):
     # ---------- 公开菜单 ----------
     def test_public_menu_lists_user_commands(self):
         text = self._router()._cmd_menu(None)
-        for word in ('歌伊状态', '今日用量', '我的记忆', '忘了我', '叫我', '关系',
-                     '今日额度', '剧情模式', '世界书状态'):
+        for word in ('歌伊状态', '今日用量', '我的记忆', '忘了我', '叫我', '共同经历', '我的约定',
+                     '剧情模式', '世界书状态'):
             self.assertIn(word, text, '公开菜单少了用户指令：%s' % word)
+
+    # 私聊专用的玩法（2026-11-21 起整体挪进「歌伊私聊菜单」）
+    PRIVATE_ONLY = ('关系', '今日额度', '群聊记忆开', '剧情篇章', '新建剧情', '续接剧情', '重开剧情', '剧情回顾',
+                    '删除回顾', '沉浸模式开', '沉浸状态', '设定角色', '旁白', '撤回旁白', '剧情摘要',
+                    '允许主动私聊', '关闭主动私聊', '主动私聊状态', '暂时安静', '恢复陪聊', '陪聊状态', '陪聊模式')
+
+    def test_public_menu_has_no_private_only_commands(self):
+        text = self._router()._cmd_menu(None)
+        for word in ('今日额度', '新建剧情', '剧情回顾', '沉浸模式开', '设定角色', '旁白 ', '撤回旁白',
+                     '允许主动私聊', '陪聊模式', '群聊记忆开'):
+            self.assertNotIn(word, text, '私聊专用指令不该出现在公开菜单：%s' % word)
+
+    def test_public_menu_points_to_private_menu(self):
+        self.assertIn('歌伊私聊菜单', self._router()._cmd_menu(None))
+
+    # ---------- 私聊菜单 ----------
+    def test_private_menu_lists_every_private_only_command(self):
+        text = self._router()._cmd_private_menu(None)
+        for word in self.PRIVATE_ONLY:
+            self.assertIn(word, text, '私聊菜单少了指令：%s' % word)
+
+    def test_private_menu_has_no_admin_commands_or_thanks(self):
+        text = self._router()._cmd_private_menu(None)
+        for word in ('渠道状态', '切换渠道', '设置key', '赞助加', '重载设定', '本群被动', '鸣谢'):
+            self.assertNotIn(word, text, '管理内容不该出现在私聊菜单：%s' % word)
+        self.assertIn('歌伊菜单', text)                                    # 有回到主菜单的指路
+
+    def test_private_menu_command_opens_in_private_and_hints_in_group(self):
+        for alias in ('歌伊私聊菜单', '私聊菜单'):
+            runtime = _Runtime(_Perms())
+            CommandRouter(runtime).try_handle(_Msg(alias, is_group=False))
+            self.assertIn('旁白', ''.join(runtime.replies), alias)
+        runtime = _Runtime(_Perms())
+        CommandRouter(runtime).try_handle(_Msg('歌伊私聊菜单', is_group=True))
+        reply = ''.join(runtime.replies)
+        self.assertIn('私聊', reply)
+        self.assertNotIn('旁白', reply)                                    # 群里不展开私聊玩法
+
+    def test_every_private_command_in_the_menu_is_actually_handled(self):
+        """菜单里写的指令不能是死的：私聊菜单列出的每个命令名，路由里都得有对应分支。"""
+        import inspect
+        source = inspect.getsource(CommandRouter)
+        for word in ('剧情篇章', '新建剧情', '续接剧情', '重开剧情', '剧情回顾', '删除回顾', '沉浸模式开',
+                     '设定角色', '撤回旁白', '剧情摘要', '允许主动私聊', '暂时安静', '陪聊模式', '今日额度'):
+            self.assertIn(word, source, '菜单里写了但路由里没有：%s' % word)
 
     def test_public_menu_has_no_admin_commands(self):
         text = self._router()._cmd_menu(None)

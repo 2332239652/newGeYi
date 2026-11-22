@@ -143,11 +143,14 @@ RP内容不得写真人user_facts/user_impressions。
 必须是本批sources真实quote中的一个连续原文片段，原样复制；不得意译、概括、拼句或把多句不同事项拼成一项。
 shared_events要求：co_enacted（当下共演）与confirmed（当下双方确认）的sources必须同时含user与assistant双方原话，
 且summary须是某条quote里含“我们/咱们/我和你/你和我/咱俩/我俩/跟我/跟你/陪你/带你/跟歌伊/和歌伊/给歌伊”的连续原文片段（例如“我们继续逛逛街”“和歌伊来到小铺子前”“先跟我回教会吧”），不得有过去回忆/不确定/第三方转述；
-若双方确实共同做了一件事（如一起逛街吃东西、同行去某处、赠送礼物并收下等），优先从双方原话中直接截取含上述双方指代的连续句子作为summary，同时附上另一方的关联原话（且assistant原话须有对应动作或确认）；
+若双方确实**已经**共同做了一件事（如一起逛街吃东西、同行去某处、赠送礼物并收下等），从双方原话中截取含上述双方指代的连续句子作为summary，同时附上另一方的关联原话（且assistant原话须有对应动作或确认）；
+**邀请、计划、提议不是已发生的经历**（如“我们去…吧”“吃完我们去散散步吧”“待会儿带你去看看”“下次…”），日常聊天（非剧情）里不要记成shared_events，有明确具体事项的只能走commitment_changes的proposed；
+歌伊自己的口癖/傲娇台词（如“就勉为其难陪你…好啦”“才不会忘掉你”）不是经历；整句只是括号里的动作描写（如“（吃面包）”）的不单独成条；群聊里同一人短时间连续的零碎小事（如反复“投喂歌伊××”）最多记一条；
 若双方原话中实在找不到含上述双方指代的连续片段，可改用user_report（仅引user原话且summary取自该user原话）或留空shared_events，切勿改写原文。
 commitment_changes要求：new open必须由承诺主体在同一句内同时写出“我答应/我会/我保证/我承诺”+“你/我们/咱们”+content原文，
 且无否定/疑问/假设词（若有“如果/只要/除非/等到/假若”须同时原样复制condition）；
-若出现口头承诺/提议/有待确认的约定但未用上述明确句式（如“等我赚到钱了，我也请回歌伊！”或转述旧约），应积极提取并写status="proposed"，不要强行写open。
+提议（status="proposed"）只收**有明确受益人、指向未来的具体事项**：本人或歌伊说出口、但未用上述明确承诺句式的约定（如“等我赚到钱了，我也请回歌伊！”“明天带你去…”“下次我请你吃…”），不要强行写open。
+以下一律不算提议、留空：歌伊的口癖/闲聊/傲娇台词（如“勉为其难多陪你一会儿”“人家可都好好记着呢”）、泛泛的建议（如“要不先做个…吧”）、用户转述的旧约（如“你昨天答应过…”）、用户自己的计划或打算（没有对歌伊说出的承诺）、没有具体事项的话。
 没有来源、受益人不明、条件不全、普通“我可以帮你”或找不到连续原文片段时均留空[]；不要猜日期或自动把到期当完成。
 """
 
@@ -560,6 +563,10 @@ class MemoryCurator:
                 data = dict(data)
                 data.pop('shared_events', None)
                 data.pop('commitment_changes', None)
+            # 经历/约定候选逐条过滤：不合格的只丢那一条，不再让它拖垮整批（用户事实、群摘要照常入库）。
+            if episode_memory is not None:
+                data = self._filter_episode_candidates(
+                    episode_memory, session_key, data, selected, episode_snapshot, tail, stats, epoch)
             try:
                 validate_curator_data(data)
                 episode_plan = (episode_memory.validate(session_key, data, selected, episode_snapshot)
@@ -647,6 +654,57 @@ class MemoryCurator:
             return stats
         finally:
             self._lock.release()
+
+    # 这些错误说明整批前提已不成立或模型引用了不存在的 ID，纠偏重提也救不回来，不再重提
+    _NO_RETRY_TAGS = ('stale', 'episode snapshot', 'forgotten', 'outside snapshot')
+    # 这些是「内容类型/频率本来就不该记」的拒绝（邀请计划、纯动作描写、群里刷屏限流），重提也不会变，不再白花一次调用
+    _FINAL_TAGS = ('rate limit', 'plan/invitation', 'only a stage direction')
+
+    def _filter_episode_candidates(self, episode_memory, session_key, data, selected, snapshot, tail,
+                                   stats, epoch):
+        """经历/约定候选逐条过滤，返回只含合格候选的 data（用户事实、群摘要等其他字段原样保留）。
+
+        线上数据（2026-11-21）：以前只要有一条候选不合格就整批作废，私聊批次 68% 因此丢光（用户事实、摘要、
+        其他合格候选全丢，游标不前进，同一批反复重试）。现在：
+          1. 逐条校验（每条走完全相同的严格校验），只丢不合格的；
+          2. 有被丢的就照旧做**一次**纠偏重提——重提常能把「措辞不是原文」这类问题救回来；
+             重提里合格的候选并进来，重提仍不合格也不影响已经合格的和整批的其他内容；
+          3. 快照过期/已遗忘这类整批性错误原样抛给后面的整批校验，仍走原来的失败路径。
+        """
+        try:
+            clean, dropped = episode_memory.drop_invalid(session_key, data, selected, snapshot)
+        except ValueError:
+            return data
+        if not dropped:
+            return clean
+        stats['episode_dropped'] = len(dropped)
+        reasons = '；'.join('%s: %s' % item for item in dropped)
+        fixable = [reason for _, reason in dropped if not any(tag in reason for tag in self._FINAL_TAGS)]
+        if fixable and not any(tag in reasons for tag in self._NO_RETRY_TAGS):
+            logger.info('记忆提炼校验未过，尝试携带报错纠偏重提一次 | %s | %s', session_key, reasons[:300])
+            retry_tail = (
+                f'{tail}\n[校验纠偏提示：上一版输出的 shared_events/commitment_changes 有条目未通过严格校验（原因：{fixable[0]}）。'
+                '请严格修正：summary/content/condition/due_text/result 必须是某条 quote 中的连续原文原样复制，'
+                'co_enacted/confirmed 须含 user 与 assistant 双方引用且 summary 含“我们/咱们/我和你/跟你/跟我/和歌伊/跟歌伊/给歌伊”，'
+                '不满足条件或找不到连续原文片段的条目请直接从 shared_events/commitment_changes 删除并留空 []，仅输出合法 JSON。]'
+            )
+            retry_data = self._request_and_parse(retry_tail, session_key)
+            if self.store.forget_epoch() != epoch:
+                return clean                     # 提交事务里会再核对 epoch，这里不用单独处理
+            if isinstance(retry_data, dict):
+                combined = dict(clean)
+                for field in ('shared_events', 'commitment_changes'):
+                    extra = retry_data.get(field)
+                    combined[field] = list(clean.get(field) or []) + (list(extra) if isinstance(extra, list) else [])
+                try:
+                    merged, _ = episode_memory.drop_invalid(session_key, combined, selected, snapshot)
+                    clean = merged
+                except ValueError:
+                    pass
+        logger.info('记忆提炼：%d 条经历/约定候选未过校验已丢弃，保留 %d 条，其余内容照常入库 | %s',
+                    len(dropped), len(clean.get('shared_events') or []) + len(clean.get('commitment_changes') or []),
+                    session_key)
+        return clean
 
     def _request_and_parse(self, prompt: str, session_key: str):
         """调模型并要求 JSON。失败时最多再试两次，返回 dict 或错误码。
@@ -927,9 +985,30 @@ class MemoryCurator:
         if thread is not None and thread.is_alive():
             thread.join(timeout=2)
 
+    PROPOSAL_SWEEP_SECONDS = 3600
+    _last_expire = 0.0
+
+    def _expire_proposals_if_due(self) -> None:
+        """每小时最多一次：把超过 `memory_proposal_expire_days`（默认 14）天仍未确认的约定提议自动过期。"""
+        now = time.time()
+        if now - self._last_expire < self.PROPOSAL_SWEEP_SECONDS:
+            return
+        self._last_expire = now
+        days = int(self.config.get('memory_proposal_expire_days', 14) or 0)
+        if days <= 0 or not self.config.get('memory_episodes_enabled', True):
+            return
+        from .episodes import EpisodeMemory
+        count = EpisodeMemory(self.store, self.config).expire_stale_proposals(days)
+        if count:
+            logger.info('约定提议自动过期 %d 条（超过 %d 天未确认）', count, days)
+
     def _loop(self) -> None:
         tick = max(15, int(self.config.get('memory_curate_tick_seconds', 60) or 60))
         while not self._stop.wait(tick):
+            try:
+                self._expire_proposals_if_due()
+            except Exception:  # noqa: BLE001 - 清理失败不影响提炼
+                logger.exception('约定提议过期清理失败')
             try:
                 for session_key in self.store.buffer_sessions():
                     if self._stop.is_set():

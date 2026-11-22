@@ -14,11 +14,11 @@ os.environ.setdefault('GEYI_DATA_DIR', _SCRATCH)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from newGeYi.routing.private_active import (  # noqa: E402
-    KEY_BUSY, KEY_COLD, KEY_DAY, KEY_HOOK, KEY_SEEN, KEY_SEND, TEMPLATES,
+    KEY_BUSY, KEY_COLD, KEY_CONSENT, KEY_DAY, KEY_HOOK, KEY_SEEN, KEY_SEND, TEMPLATES,
     PrivateActivePlanner, PrivateActiveService,
 )
 
-SESSION = '00000000000000000000000000000000:qq:onebot:private:-:1000000002'
+SESSION = '9857f8fabcf9aba3ca4eb5f83cc3b727:qq:onebot:private:-:1000000002'
 UID = '1000000002'
 HOUR = 3600.0
 DAY = 86400.0
@@ -61,7 +61,9 @@ def commitment_row(row_id=2, content='明天一起烤面包', status='open', upd
 
 
 def plan(config=None, episodes=None, store=None):
-    cfg = {'private_active_enabled': True}
+    # 2026-11-21 起默认只有心动及以上才会被主动找；这组测试验证的是判定机制本身（用阶段 2 的用户），
+    # 所以夹具把最低阶段放到 1。新的阶段规则/间隔/升段事件见 test_private_active_events.py。
+    cfg = {'private_active_enabled': True, 'private_active_min_stage': 1}
     cfg.update(config or {})
     store = store or FakeStore()
     return PrivateActivePlanner(store, cfg, episodes if episodes is not None else FakeEpisodes()), store
@@ -101,16 +103,13 @@ class PlannerConfigTest(unittest.TestCase):
 
 
 class TemplateTest(unittest.TestCase):
-    def test_five_templates_use_the_expected_slots(self):
-        from string import Formatter
-
-        slots = {1: ['commitment'], 2: ['episode'], 3: ['topic', 'episode'],
-                 4: ['commitment'], 5: ['episode', 'topic']}
-        self.assertEqual(set(slots), set(TEMPLATES))
-        for number, template in TEMPLATES.items():
-            self.assertEqual(slots[number], [
-                field for _, field, _, _ in Formatter().parse(template) if field
-            ])
+    def test_five_templates_copied_verbatim(self):
+        self.assertEqual(5, len(TEMPLATES))
+        self.assertEqual('刚泡好一壶热茶，忽然想起「{commitment}」这件事。', TEMPLATES[1])
+        self.assertEqual('傍晚教堂的钟刚响过，莫名又想起「{episode}」那天了。', TEMPLATES[2])
+        self.assertEqual('刚听见镇上有人说起{topic}，不知怎么又想起了「{episode}」。', TEMPLATES[3])
+        self.assertEqual('晚祷刚结束，外头风有点凉，「{commitment}」的事我一直记着。', TEMPLATES[4])
+        self.assertEqual('擦窗台时看见小木雕，忽然想起「{episode}」，顺便想和你聊聊{topic}。', TEMPLATES[5])
 
     def test_template_one_fills_commitment(self):
         planner, _ = plan(episodes=FakeEpisodes(commitments=[commitment_row()]))
@@ -130,18 +129,20 @@ class TemplateTest(unittest.TestCase):
         self.assertEqual(1, hook)
 
     def test_template_four_for_high_stage_commitment(self):
-        planner, _ = plan(episodes=FakeEpisodes(commitments=[commitment_row()]))
+        # 高阶段只挂「近 30 天内有证据」的记忆（HOOK_MAX_AGE），所以约定要带一个近期的时间
+        planner, store = plan(episodes=FakeEpisodes(commitments=[commitment_row(updated_at=BASE + 29 * HOUR)]))
+        store.set_setting(KEY_CONSENT + SESSION, '1')
         number, text, _hook = planner.decide(SESSION, UID, 'chat', 5, now=BASE + 30 * HOUR,
                                              silence=30 * HOUR)
         self.assertEqual(4, number)
-        self.assertIn('明天一起烤面包', text)
+        self.assertIn('我一直记着', text)
 
     def test_template_five_for_long_absence(self):
         planner, _ = plan(episodes=FakeEpisodes(events=[event_row()]))
         number, text, _hook = planner.decide(SESSION, UID, 'chat', 3, now=BASE + 72 * HOUR,
                                             silence=72 * HOUR, topic='磨坊的风车')
         self.assertEqual(5, number)
-        self.assertIn('一起去镇口买面包', text)
+        self.assertIn('小木雕', text)
         self.assertIn('磨坊的风车', text)
 
     def test_template_three_for_topic_with_episode(self):
@@ -349,6 +350,35 @@ class MemoryReuseTest(unittest.TestCase):
         self.assertIsNotNone(planner.decide(SESSION, UID, 'chat', 2, now=now, silence=30 * HOUR)[0])
 
 
+class HighStagePolicyTest(unittest.TestCase):
+    def setUp(self):
+        self.planner, self.store = plan(episodes=FakeEpisodes(events=[event_row(updated_at=BASE)]))
+
+    def decide(self, days=0, **kwargs):
+        return self.planner.decide(
+            SESSION, UID, 'chat', 4, now=BASE + days * 24 * HOUR, silence=24 * HOUR, **kwargs)
+
+    def test_consent_and_frequency(self):
+        # 2026-11-21 起默认同意：没设置过就可以主动找；只有发过「关闭主动私聊」（'0'）才退出
+        self.assertIsNotNone(self.decide()[0])
+        self.store.set_setting(KEY_CONSENT + SESSION, '0')
+        self.assertEqual('consent', self.decide()[1])
+        self.store.set_setting(KEY_CONSENT + SESSION, '1')
+        self.planner.note_send(SESSION, 1, now=BASE)
+        self.planner.note_user_message(SESSION, '你好', now=BASE + HOUR)
+        self.assertEqual('active_interval', self.decide(days=2)[1])      # 心动：三天一次
+        self.assertIsNotNone(self.decide(days=3)[0])
+
+    def test_opt_out_pending_and_old_memory(self):
+        self.store.set_setting(KEY_CONSENT + SESSION, '1')
+        self.assertEqual('pending_event', self.decide(pending_event='bond')[1])
+        # 记忆超过 30 天不再当话头；高阶段不再因此放弃，改用通用开场白（心动用户经历往往很少）
+        number, _text, hook = self.decide(days=31)
+        self.assertEqual((6, ''), (number, hook))
+        self.store.set_setting(KEY_CONSENT + SESSION, '0')
+        self.assertEqual('consent', self.decide()[1])
+
+
 class ServiceTest(unittest.TestCase):
     """`PrivateActiveService`：默认关闭时零动作，开启后真的发出去。"""
 
@@ -378,7 +408,7 @@ class ServiceTest(unittest.TestCase):
         service.planner.note_user_message(SESSION, '嗯', now=now - 8 * HOUR)
         sent = service.tick(now=now)
         self.assertEqual(1, len(sent))
-        self.assertIn('明天一起烤面包', sent[0][1])
+        self.assertIn('热茶', sent[0][1])
         self.assertEqual(1, len(runtime.replies))
         self.assertEqual(1, service.planner.cold_count(SESSION))
 
@@ -509,7 +539,7 @@ def _at_hour(hour):
 
 
 def time_now():
-    return _at_hour(12)
+    return BASE
 
 
 class FakeRelationship:
@@ -526,7 +556,7 @@ class FakeRelationship:
 class _Msg:
     def __init__(self, text, target):
         from newGeYi.models import IncomingMessage, SessionKey
-        self.session = SessionKey(bot_hash='00000000000000000000000000000000', platform='qq',
+        self.session = SessionKey(bot_hash='9857f8fabcf9aba3ca4eb5f83cc3b727', platform='qq',
                                   sdk='onebot', session_type='private', host_id='-', target_id=target)
         self.message_id = '1'
         self.sender_id = target
@@ -545,7 +575,8 @@ def _msg(text, target=UID):
 
 class FakeRuntime:
     def __init__(self, reply_accepted=True, **cfg):
-        self.config = {'private_active_enabled': False}
+        # private_enabled：`_available` 要求私聊功能开着（线上是 true），夹具以前没设，5 个服务测试因此一直失败
+        self.config = {'private_active_enabled': False, 'private_enabled': True, 'private_active_min_stage': 1}
         self.config.update(cfg)
         self.store = FakeStore()
         self.episodes = FakeEpisodes()

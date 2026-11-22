@@ -44,7 +44,9 @@ AUTH_STATUS = {401, 403}
 CLIENT_ERROR_STATUS = {400, 404, 405, 409, 413, 414, 415, 422, 431, 501}
 # 后台任务：它们的超时/连接抖动**不计入渠道健康**（提炼是"尽力而为"，不该拖累聊天）。
 # 见 _mark_failure 里的说明与 2026-11-07 的失败率数据（提炼 28% vs 聊天 1~3%）。
-BACKGROUND_KINDS = frozenset({'memory_curate'})
+BACKGROUND_KINDS = frozenset({'memory_curate', 'scene', 'affection', 'gate'})
+# 前台：聊天类。旁白（narrator）是沉浸篇章里和歌伊共演的主持人，口径与歌伊一致，走前台，不碰后台组。
+FOREGROUND_KINDS = frozenset({'chat', 'passive', 'active', 'narrator', 'image_prompt'})
 PROBE_PROMPT = 'hi'
 
 
@@ -357,9 +359,10 @@ def build_providers(config: dict) -> list[Provider]:
 
 
 class LLMGateway:
-    def __init__(self, store: SQLiteStore, config: dict):
+    def __init__(self, store: SQLiteStore, config: dict, *, settings_namespace: str = ''):
         self.store = store
         self.config = config
+        self._settings_namespace = str(settings_namespace or '').strip('.')
         self._semaphore = threading.Semaphore(int(config.get('global_concurrency', 4)))
         self._local = threading.local()
         self._lock = threading.RLock()
@@ -429,9 +432,13 @@ class LLMGateway:
     def _operation_valid_locked(self, token: tuple) -> bool:
         return token == self._operation_token_locked()
 
-    @staticmethod
-    def _health_exempt(kind: str, error_code: str) -> bool:
-        return kind in BACKGROUND_KINDS and error_code in ('timeout', 'connection_error')
+    def _health_exempt(self, kind: str, error_code: str) -> bool:
+        # Keep the historical standalone memory-curation exemption. The isolated
+        # runtime backend must count its own timeouts so dead routes cool down and
+        # fail over without repeatedly delaying every background task.
+        isolated_background = self._settings_namespace == 'gw.background'
+        exempt_kind = kind == 'memory_curate' and not isolated_background
+        return exempt_kind and error_code in ('timeout', 'connection_error')
 
     @property
     def _failover_cfg(self) -> dict:
@@ -460,7 +467,7 @@ class LLMGateway:
 
     def _last_resort_name(self) -> str:
         """兜底渠道名（`failover.last_resort_provider`），没配就是空串。"""
-        return str(self._failover_cfg.get('last_resort_provider', '') or '').strip()
+        return str(self._failover_cfg.get('last_resort_provider', 'official-chat') or '').strip()
 
     def set_notify(self, callback) -> None:
         """注入「通知骰主」的回调：callback(text) -> None。"""
@@ -514,20 +521,33 @@ class LLMGateway:
         # 骰主的口径是「五个全挂就切官方 DeepSeek 不再尝试，直到我手动切回其中一个」——
         # 这个语义 anchor 表达不了（anchor 只是「不许越过它往上」，
         # 而官方 DeepSeek 排在最后，锚点逻辑会判定"之下没有渠道"从而忽略限制）。
+        strict_kinds = bool(self.config.get('_gateway_strict_route_kinds'))
+
+        def eligible(provider):
+            if not kind:
+                return True
+            if strict_kinds:
+                return provider.kinds is None or kind in provider.kinds
+            return provider.serves(kind)
+
         if hold:
-            held = [p for p in pairs if p[0].name == hold]
+            held = [p for p in pairs if p[0].name == hold and eligible(p[0])]
             if held:
                 return held
-            logger.warning('锁定的兜底渠道 %s 已不在配置里，自动解除锁定', hold)
-            with self._lock:
-                if self._hold_name == hold:
-                    self._hold_name = ''
-                    self._persist_locked()
+            if not any(p[0].name == hold for p in pairs):
+                logger.warning('锁定的兜底渠道 %s 已不在配置里，自动解除锁定', hold)
+                with self._lock:
+                    if self._hold_name == hold:
+                        self._hold_name = ''
+                        self._persist_locked()
 
         if kind:
-            scoped = [p for p in pairs if p[0].serves(kind)]
+            scoped = [p for p in pairs if eligible(p[0])]
             if scoped:
                 pairs = scoped
+            elif strict_kinds:
+                logger.warning('后台没有渠道声明服务 %s，拒绝跨类型回退', kind)
+                return []
             else:
                 logger.warning('没有渠道声明服务 %s，退回全部渠道', kind)
 
@@ -550,14 +570,38 @@ class LLMGateway:
                 logger.warning('手动锚点 %s 之下没有其他渠道，本轮忽略锚点限制',
                                self._anchor_name)
 
-        # 有渠道显式声明当前类型时优先使用，保留兼容渠道作为兜底。
-        # 先比较显式声明，再比较固定的当前渠道。
+        # ===== 显式声明优先（2026-11-18）=====
+        # 骰主的要求是「前后台路由分开：后台三条渠道自己管自己」。以前 `serves()` 里
+        # 'chat' 是通配，前台主力（p1-p6）也算服务 scene/affection/gate，于是按 priority
+        # 一排，后台的 relay-bg-a(p7)、bg-deepseek(p8) 全排在前台后面，永远轮不到。
+        # 现在：有渠道**显式**声明了这个 kind 时，显式渠道排在前面——后台 kind 先在后天
+        # 渠道之间故障转移，前台渠道只当最后兜底（通配兜底本身保留，不改 serves()）。
+        # 没有渠道显式声明时 wildcard_rank 恒为 0，顺序和以前一模一样。
+        #
+        # 注意 wildcard_rank 排在「当前渠道优先」之前：当前渠道是聊天那条线，它对
+        # scene/affection 只是通配服务，不该把整类后台活抢过去（2026-11-18 骰主：
+        # 「后台的三个模型自己管自己」）。对 chat 本身没有影响——服务 chat 的都是
+        # 显式声明 chat 的渠道，wildcard 恒为 0，当前渠道照样排第一。
         explicit = kind and any(
             p[0].kinds is not None and kind in p[0].kinds for p in pairs
         )
 
+        route_order = self.config.get('_gateway_route_order')
+        route_rank = {str(name): index for index, name in enumerate(route_order)} if isinstance(route_order, list) else {}
+
         def rank(pair):
             provider, state = pair
+            if route_rank:
+                # Runtime background routing has an explicit authoritative order.
+                # Health still decides which tier can run; recovery therefore returns
+                # to the first healthy route on the next request, even if current was
+                # a later fallback.
+                return (
+                    1 if not state.healthy else 0,
+                    route_rank.get(provider.name, len(route_rank)),
+                    provider.priority,
+                    provider.name,
+                )
             wildcard = 0
             if explicit and not (provider.kinds is not None and kind in provider.kinds):
                 wildcard = 1      # 只靠 'chat' 通配才接这个 kind 的渠道
@@ -607,6 +651,8 @@ class LLMGateway:
         'affection': 'affection_provider',
         # 工作记忆的状态纸条（2026-11-10）：机械压缩活，指到便宜渠道
         'scene': 'scene_provider',
+        # 旁白（2026-11-21）：默认与歌伊本体同一组前台模型；想单独钉一条渠道时填 narrator_provider
+        'narrator': 'narrator_provider',
     }
 
     def _preferred_for(self, kind: str) -> str:
@@ -666,7 +712,9 @@ class LLMGateway:
             hold = self._hold_name
             history = list(self._history)
         if not pairs:
-            return '尚未配置任何模型渠道（config.json 的 providers 为空且缺少 api_endpoint/api_key）'
+            prefix = (f'配置错误: {self.route_config_error}\n'
+                      if getattr(self, 'route_config_error', '') else '')
+            return prefix + '尚未配置任何模型渠道（config.json 的 providers 为空且缺少 api_endpoint/api_key）'
         lines = ['--- 模型渠道 ---']
         if hold:
             lines.append(f'⛔ 已锁定兜底渠道: {hold}（五个候选全挂后自动切入）'
@@ -944,7 +992,7 @@ class LLMGateway:
         """待重试时的候选顺序：锚点排第一，其余按优先级（绝不越过锚点往上）。
 
         **锚点即使标了 `manual_only` 也要试**：骰主手动切过去的那条本来就可能带这个标记
-        （锚点可能被设为 manual_only），把它过滤掉等于「从锚点重试」却一次都不碰锚点。
+        （线上 official-chat 就是 manual_only），把它过滤掉等于「从锚点重试」却一次都不碰锚点。
         """
         with self._lock:
             pairs = list(self._pairs)
@@ -1011,8 +1059,9 @@ class LLMGateway:
     def _escalate_to_last_resort(self, error_code: str, deferred: list | None = None) -> None:
         """候选渠道全挂 → 切到兜底；可选是否锁定。
 
-        `failover.lock_last_resort` 默认为 true。设为 false 可继续探测更高优先级渠道，
-        并在其恢复后自动切回。
+        `failover.lock_last_resort` 默认为 true，保留旧的人工锁定语义。生产环境可以
+        设为 false：官方 DeepSeek 只作为当前可用渠道，后台探测线程继续周期性探测更高
+        优先级渠道，恢复后自动切回，不需要骰主手动解锁。
         """
         lock = bool(self._failover_cfg.get('lock_last_resort', True))
         name = self._last_resort_name()
@@ -1430,7 +1479,8 @@ class LLMGateway:
         # 以前它一次超时（60s×2 重试=120s）就把整条渠道判死 5 分钟，
         # 聊天明明好的，却因为提炼慢被一起判了——这正是「显示全部掉线」的主要来源。
         # 认证类（401/403）和 5xx 仍然计入：那些是渠道德问题，得让人知道。
-        if kind in BACKGROUND_KINDS and error_code in ('timeout', 'connection_error'):
+        if (kind == 'memory_curate' and self._settings_namespace != 'gw.background'
+                and error_code in ('timeout', 'connection_error')):
             logger.info('后台任务 %s 的 %s 不计入渠道健康：%s', kind, error_code, provider.name)
             with self._lock:
                 state.last_error = error_code
@@ -1808,21 +1858,27 @@ class LLMGateway:
         return False
 
     # ==================== 持久化 ====================
+    def _setting_key(self, key: str) -> str:
+        if not self._settings_namespace:
+            return key
+        suffix = key[3:] if key.startswith('gw.') else key
+        return f'{self._settings_namespace}.{suffix}'
+
     def _persist_locked(self) -> None:
         try:
             transaction = getattr(self.store, 'transaction', None)
             with transaction() if transaction is not None else nullcontext():
-                self.store.set_setting(_KEY_CURRENT, self._current_name)
-                self.store.set_setting(_KEY_ANCHOR, self._anchor_name)
-                self.store.set_setting(_KEY_HOLD, self._hold_name)
+                self.store.set_setting(self._setting_key(_KEY_CURRENT), self._current_name)
+                self.store.set_setting(self._setting_key(_KEY_ANCHOR), self._anchor_name)
+                self.store.set_setting(self._setting_key(_KEY_HOLD), self._hold_name)
                 pending = ({'reason': 'all_down_soft', 'retry_at': self._pending_hold_at,
                             'error': self._pending_error, 'from': self._pending_from,
                             'anchor': self._anchor_name, 'current': self._current_name}
                            if self._pending_hold_at and not self._hold_name else {})
-                self.store.set_setting(_KEY_PENDING, json.dumps(pending, ensure_ascii=False))
+                self.store.set_setting(self._setting_key(_KEY_PENDING), json.dumps(pending, ensure_ascii=False))
                 unhealthy = [p.name for p, st in self._pairs if not st.healthy]
-                self.store.set_setting(_KEY_UNHEALTHY, json.dumps(unhealthy, ensure_ascii=False))
-                self.store.set_setting(_KEY_HISTORY, json.dumps(self._history, ensure_ascii=False))
+                self.store.set_setting(self._setting_key(_KEY_UNHEALTHY), json.dumps(unhealthy, ensure_ascii=False))
+                self.store.set_setting(self._setting_key(_KEY_HISTORY), json.dumps(self._history, ensure_ascii=False))
         except Exception:  # noqa: BLE001 - 持久化失败不影响主流程
             logger.exception('渠道状态持久化失败')
 
@@ -1830,11 +1886,11 @@ class LLMGateway:
         """启动时恢复上次的当前渠道、手动锚点与不可用标记（失败不影响启动）。"""
         try:
             names = [p.name for p, _ in self._pairs]
-            current = str(self.store.get_setting(_KEY_CURRENT) or '').strip()
-            anchor = str(self.store.get_setting(_KEY_ANCHOR) or '').strip()
-            hold = str(self.store.get_setting(_KEY_HOLD) or '').strip()
-            unhealthy = json.loads(self.store.get_setting(_KEY_UNHEALTHY) or '[]')
-            history = json.loads(self.store.get_setting(_KEY_HISTORY) or '[]')
+            current = str(self.store.get_setting(self._setting_key(_KEY_CURRENT)) or '').strip()
+            anchor = str(self.store.get_setting(self._setting_key(_KEY_ANCHOR)) or '').strip()
+            hold = str(self.store.get_setting(self._setting_key(_KEY_HOLD)) or '').strip()
+            unhealthy = json.loads(self.store.get_setting(self._setting_key(_KEY_UNHEALTHY)) or '[]')
+            history = json.loads(self.store.get_setting(self._setting_key(_KEY_HISTORY)) or '[]')
         except Exception:  # noqa: BLE001
             return
         if isinstance(history, list):
@@ -1861,7 +1917,7 @@ class LLMGateway:
                     state.last_error = 'restored_unhealthy'
         # 自动软降级明确落盘来源及到期时间；缺此记录的 manual_only 仍视为手选。
         try:
-            pending = json.loads(self.store.get_setting(_KEY_PENDING) or '{}')
+            pending = json.loads(self.store.get_setting(self._setting_key(_KEY_PENDING)) or '{}')
             retry_at = float(pending.get('retry_at', 0)) if isinstance(pending, dict) else 0.0
             if (retry_at > 0 and pending.get('reason') == 'all_down_soft'
                     and pending.get('anchor', '') == self._anchor_name
@@ -1929,6 +1985,166 @@ class LLMGateway:
             )
         except Exception:  # noqa: BLE001 - 指标失败不影响主流程
             pass
+
+
+class RoutingLLMGateway:
+    """Runtime gateway facade with independent foreground/background failover lanes."""
+
+    def __init__(self, store: SQLiteStore, config: dict):
+        self.store = store
+        self.config = copy.deepcopy(config)
+        front, back = self._lane_configs(config)
+        self.foreground = LLMGateway(store, front, settings_namespace='gw.foreground')
+        self.background = LLMGateway(store, back, settings_namespace='gw.background')
+        self.background.route_config_error = str(back.get('_gateway_route_error') or '')
+
+    @staticmethod
+    def _lane_configs(config: dict) -> tuple[dict, dict]:
+        base = copy.deepcopy(config)
+        raw = config.get('providers')
+        raw_order = config.get('background_provider_order')
+        order_error = ''
+        if raw_order and not isinstance(raw_order, list):
+            order_error = 'background_provider_order 必须是渠道名称数组'
+        elif isinstance(raw_order, list) and any(not isinstance(name, str) or not name.strip()
+                                                  for name in raw_order):
+            order_error = 'background_provider_order 包含空值或非文本项'
+        order = [name.strip() for name in raw_order] if isinstance(raw_order, list) and not order_error else []
+        # A top-level single provider or old empty provider list remains usable by both
+        # lanes, with fully separate runtime and persisted state.
+        if not isinstance(raw, list) or not raw:
+            front, back = copy.deepcopy(base), copy.deepcopy(base)
+            back['_gateway_strict_route_kinds'] = True
+            backend_failover = copy.deepcopy(back.get('failover') or {})
+            backend_failover['lock_last_resort'] = False
+            back['failover'] = backend_failover
+            if order or order_error:
+                usable = {provider.name: provider for provider in build_providers(config)}
+                validation_error = order_error or RoutingLLMGateway._validate_order(order, usable, set(usable))
+                if validation_error:
+                    back['providers'] = []
+                    back['api_endpoint'] = back['fast_model'] = back['api_key'] = ''
+                    back['_gateway_route_error'] = validation_error
+                else:
+                    back['_gateway_route_order'] = order
+                    back['failover'] = copy.deepcopy(back.get('failover') or {})
+                    back['failover']['last_resort_provider'] = order[-1]
+                    for key in LLMGateway._KIND_PROVIDER_KEYS.values():
+                        back.pop(key, None)
+            return front, back
+
+        usable = {provider.name: provider for provider in build_providers(config)}
+        front_names, back_names = set(), set()
+        for name, provider in usable.items():
+            kinds = provider.kinds
+            if kinds is None or provider.serves('chat') or provider.serves('passive') or provider.serves('active'):
+                front_names.add(name)
+            # The historical `chat` wildcard intentionally covers all non-curation
+            # kinds in a mixed pool. It must not opt a chat-only provider into the
+            # isolated backend lane.
+            if kinds is None or bool(kinds & BACKGROUND_KINDS):
+                back_names.add(name)
+
+        def lane(names: set[str]) -> dict:
+            value = copy.deepcopy(base)
+            value['providers'] = [
+                copy.deepcopy(item) for index, item in enumerate(raw)
+                if isinstance(item, dict)
+                and str(item.get('name') or f'provider{index + 1}').strip() in names
+            ]
+            # Prevent build_providers from borrowing the legacy top-level channel when
+            # this explicitly configured lane has no eligible providers.
+            value['api_endpoint'] = ''
+            value['fast_model'] = ''
+            value['api_key'] = ''
+            return value
+
+        front, back = lane(front_names), lane(back_names)
+        back['_gateway_strict_route_kinds'] = True
+        backend_failover = copy.deepcopy(back.get('failover') or {})
+        backend_failover['lock_last_resort'] = False
+        back['failover'] = backend_failover
+        if order or order_error:
+            validation_error = order_error or RoutingLLMGateway._validate_order(order, usable, back_names)
+            if validation_error:
+                back['providers'] = []
+                back['api_endpoint'] = back['fast_model'] = back['api_key'] = ''
+                back['_gateway_route_error'] = validation_error
+            else:
+                back['_gateway_route_order'] = order
+                rank = {name: index + 1 for index, name in enumerate(order)}
+                back['providers'] = [item for item in back['providers']
+                                     if str(item.get('name') or '').strip() in rank]
+                for item in back['providers']:
+                    item['priority'] = rank[str(item.get('name') or '').strip()]
+                for key in LLMGateway._KIND_PROVIDER_KEYS.values():
+                    back.pop(key, None)
+                failover = copy.deepcopy(back.get('failover') or {})
+                failover['last_resort_provider'] = order[-1]
+                back['failover'] = failover
+        else:
+            failover = copy.deepcopy(back.get('failover') or {})
+            last_resort = str(failover.get('last_resort_provider') or '').strip()
+            if last_resort and last_resort not in back_names:
+                failover['last_resort_provider'] = ''
+                back['failover'] = failover
+        return front, back
+
+    @staticmethod
+    def _validate_order(order: list[str], usable: dict, background_names: set[str]) -> str:
+        missing = [name for name in order if name not in usable]
+        ineligible = [name for name in order if name in usable and name not in background_names]
+        manual = [name for name in order if name in usable and usable[name].manual_only]
+        if missing:
+            return '后台渠道顺序包含未启用或无效的渠道: ' + ', '.join(missing)
+        if ineligible:
+            return '后台渠道顺序引用了不属于后台的渠道: ' + ', '.join(ineligible)
+        if manual:
+            return '后台渠道顺序包含 manual_only 渠道: ' + ', '.join(manual)
+        if len(set(order)) != len(order):
+            return '后台渠道顺序包含重复名称'
+        return ''
+
+    def set_notify(self, callback) -> None:
+        self.foreground.set_notify(callback)
+        self.background.set_notify(callback)
+
+    def reload(self, config: dict) -> None:
+        self.config = copy.deepcopy(config)
+        front, back = self._lane_configs(config)
+        self.foreground.reload(front)
+        self.background.reload(back)
+        self.background.route_config_error = str(back.get('_gateway_route_error') or '')
+
+    def invalidate_config(self) -> None:
+        self.foreground.invalidate_config()
+        self.background.invalidate_config()
+
+    def start_probe(self) -> None:
+        self.foreground.start_probe()
+        self.background.start_probe()
+
+    def stop_probe(self) -> None:
+        self.foreground.stop_probe()
+        self.background.stop_probe()
+
+    def chat(self, req: ModelRequest, kind: str = 'chat', session_key: str = '') -> ModelResult:
+        if kind in BACKGROUND_KINDS:
+            lane = self.background
+        elif kind in FOREGROUND_KINDS:
+            lane = self.foreground
+        else:
+            return ModelResult(ok=False, error_code='no_provider',
+                               error_message=f'未配置调用类型 {kind!r} 的模型路由')
+        if lane is self.background and getattr(lane, 'route_config_error', ''):
+            return ModelResult(ok=False, error_code='no_provider',
+                               error_message=lane.route_config_error)
+        return lane.chat(req, kind=kind, session_key=session_key)
+
+    # Compatibility API is foreground-only. Backend-aware status/UI can read the
+    # explicit `.background` engine without changing legacy switch behavior.
+    def __getattr__(self, name):
+        return getattr(self.foreground, name)
 
 
 def new_request_id() -> str:

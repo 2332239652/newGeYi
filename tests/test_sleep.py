@@ -31,10 +31,10 @@ from newGeYi.runtime.sleep import (  # noqa: E402
     parse_window,
 )
 
-BOT = '00000000000000000000000000000000'
-OWNER = '100000001'
+BOT = '9857f8fabcf9aba3ca4eb5f83cc3b727'
+OWNER = '1364901114'
 STRANGER = '1000000002'
-GROUP = '1013491196'
+GROUP = '1438292835'
 
 
 def ts_at(hour: int, minute: int, day_offset: int = 0) -> float:

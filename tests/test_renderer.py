@@ -1,7 +1,7 @@
 # -*- encoding: utf-8 -*-
 """渲染层回归：模型的「内心草稿 / 英文前言」一个字都不许漏进群。
 
-背景（2026-10-30 线上）：小群 1130455496 收到一条完整的条列提纲——
+背景（2026-10-30 线上）：小群 1157510110 收到一条完整的条列提纲——
 
     赛博刀子：
     - 夸歌伊厉害，但安抚熠暗…
@@ -78,7 +78,7 @@ class OutlineDraftTest(unittest.TestCase):
         self.assertFalse(out.startswith('I should'), out)
         self.assertIn('诶？今天是万圣节吗？', out)
 
-        # ② 冒号 + 引号收尾（2026-10-30 大群 1013491196，原文照抄）
+        # ② 冒号 + 引号收尾（2026-10-30 大群 1438292835，原文照抄）
         raw2 = ('Here\'s what I\'ll say: "哼哼，这种事情不用搜也是刻在直觉里的嘛！'
                 '而且歌靡难道不觉得现在的我才是最棒的吗～"')
         out2 = self.renderer._strip_thinking_process(raw2)
@@ -119,7 +119,7 @@ class OutlineDraftTest(unittest.TestCase):
             self.assertFalse(is_silent_reply(sample), f'正常回复被判成哨兵: {sample!r}')
 
 
-# 2026-11-01 线上原样（小群 957309761，B 站愚人节剧情视频触发的主动搭话）：
+# 2026-11-01 线上原样（小群 1894435455，B 站愚人节剧情视频触发的主动搭话）：
 # 模型把「写给自己的写稿备忘」整段发了出去
 PLAN_LEAK = (
     '（或者顺着刚才聊的边狱话题发出来的），作为歌伊，可以结合愚人节剧情被创飞的梗、'
@@ -130,7 +130,7 @@ PLAN_LEAK = (
 )
 
 SESSION = SessionKey(bot_hash='hash', platform='qq', sdk='onebot',
-                     session_type='group', host_id='-', target_id='957309761')
+                     session_type='group', host_id='-', target_id='1894435455')
 
 
 def fake_msg() -> IncomingMessage:
@@ -188,7 +188,7 @@ class PlanLeakTest(unittest.TestCase):
 class AtCodeTest(unittest.TestCase):
     """@ 不许再变成一串数字。
 
-    2026-11-04 线上原话：`【@2309394954】我刚才明明讲了流血电弧和毒震波呀！`
+    2026-11-04 线上原话：`【@1732011974】我刚才明明讲了流血电弧和毒震波呀！`
     —— 模型是照着上下文里 `【@<id>】` 的旧格式学的：`op_codes_to_plain` 以前把
     `[OP:at,id=…,name=梦语熙]` 里的昵称丢掉，只吐 id。
     """
@@ -198,7 +198,7 @@ class AtCodeTest(unittest.TestCase):
 
     # ---- 入参：OP / CQ 的 @ 码 → @名字 ----
     def test_op_at_uses_name(self):
-        self.assertEqual(op_codes_to_plain('[OP:at,id=2933419998,name=歌伊] 你好'),
+        self.assertEqual(op_codes_to_plain('[OP:at,id=1602818019,name=歌伊] 你好'),
                          '@歌伊 你好')
 
     def test_cq_at_uses_name(self):

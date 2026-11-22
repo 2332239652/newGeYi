@@ -1,56 +1,300 @@
-# 歌伊 newGeYi v2.10.1
+# 歌伊 newGeYi v2.17.3
 
-模块化 OlivOS 角色扮演 AI 聊天插件，包含多渠道模型调用、关系阶段、长期记忆、世界书与 Web 调试面板。
+面向 [OlivOS](https://github.com/OlivOS-Team/OlivOS) 的角色扮演 AI 聊天插件：多渠道模型路由与故障转移、四层长期记忆、世界书、私聊好感度（galgame 式关系阶段）、
+剧情 / 沉浸模式与旁白、主动私聊、NovelAI 生图、表情包与语音、可视化调试台。
 
-项目维护者的公开主页在爱发电。 [gemiabyss](https://ifdian.net/a/gemiabyss)
+**所有功能按需启用**——最小配置只需要一个模型渠道，就能得到一个会聊天、有记忆的群聊/私聊角色；其余能力默认关闭或保持保守，想要什么再打开什么。
 
-## 安装
+> 项目维护者的公开主页在爱发电：[gemiabyss](https://ifdian.net/a/gemiabyss)。功能不锁、源码全开，赞助只在额度上留位置，随意。
 
-将 `newGeYi` 目录放入 OlivOS 的 `plugin/app/`。首次运行前，复制 `config.example.json` 为 `config.json`，填写模型渠道及必要的管理账号。运行配置、数据库和生成数据仅保存在本地，不要提交到版本库。
+---
 
-插件面向 Python 3.11；模型接口使用 OpenAI 或 Anthropic 兼容 API。安装依赖以宿主 OlivOS 环境为准。
+## 目录
 
-## 配置
+- [1. 快速开始](#1-快速开始)
+- [2. 功能总览：按需选配](#2-功能总览按需选配)
+- [3. 选配指南：我想要什么，该开哪些](#3-选配指南我想要什么该开哪些)
+- [4. 模型渠道配置](#4-模型渠道配置)
+- [5. 角色设定、世界书与素材](#5-角色设定世界书与素材)
+- [6. 常用指令](#6-常用指令)
+- [7. 数据、隐私与安全](#7-数据隐私与安全)
+- [8. 开发与测试](#8-开发与测试)
+- [9. 文档索引与版本记录](#9-文档索引与版本记录)
 
-- `api_endpoint`、`api_key`、`fast_model`：单渠道配置。
-- `providers`：多渠道路由。每个渠道配置名称、端点、模型、凭据与优先级；凭据可由环境变量提供。
-- `owner_ids`：管理账号列表。示例配置默认为空，请在本地设置。
-- `private_enabled`、`memory_enabled`、`worldbook_enabled`、`galgame_enabled`：按需启用相应功能。
+---
 
-完整配置默认值见 `config.py`。本地密钥请放入 `config.json` 或环境变量。发布包附带最小角色提示和世界书示例，可在运行数据目录中换成自己的设定。
+## 1. 快速开始
 
-## 功能
+**环境**：OlivOS（QQ / OneBot）、Python 3.11+、至少一个 OpenAI 或 Anthropic 兼容的模型 API。依赖以宿主 OlivOS 环境为准（需要 `requests`）；
+只有「生图」额外需要 Pillow。
 
-- 被动回复、主动聊天、图片理解及可选表情素材。
-- 多渠道按优先级路由、故障转移、健康探测、熔断冷却与手动切换。
-- 可选私聊关系阶段、好感度与阶段化世界书内容。
-- 用户事实、印象与对话摘要组成的长期记忆，支持查看和删除。
-- Web 调试面板用于检查会话、记忆、调用统计与运行状态。
-- 本地 SQLite 状态存储；用户数据目录与插件包资源分离。
+1. 把本仓库目录放到 OlivOS 的 `plugin/app/newGeYi/`（目录名必须是 `newGeYi`）。
+2. 第一次启动会在 `plugin/data/newGeYi/` 下生成 `config.json`（默认配置）。也可以先把 [`config.example.json`](config.example.json) 复制为
+   `plugin/data/newGeYi/config.json`（示例只列常用项；其中 `voice_enabled=false`、`daily_call_budget`/`daily_output_token_budget` 的保守值与代码默认值不同，其余未列出的键用代码默认值，完整默认值见 `config.py`），再填写：
+   - `providers[0]` 的 `endpoint` / `model` / `api_key`（密钥也可以不写进文件，改用环境变量，见 [第 4 节](#4-模型渠道配置)）；
+   - `owner_ids`：你自己的 QQ 号（骰主/管理员，能用管理指令）。
+3. 在 OlivOS 里「重载插件」。在群里发 `歌伊菜单`、`歌伊状态` 确认在线；对她说话（含触发词「歌伊」或 @ 她）试试回复。
+4. 想可视化改配置：发 `面板地址` 拿本地调试台地址，或在 OlivOS 1.0+ 的「插件页面」里打开「歌伊调试台」（见 [docs/WEBUI.md](docs/WEBUI.md)）。
+   配置页每一项都有说明，保存即生效，不需要重载。
 
-各功能默认值以 `config.example.json` 为准。关系系统及记忆功能涉及持久化用户数据，启用前请先核对本地配置与数据保留需求。
+> **运行数据都在 `plugin/data/newGeYi/`**（配置、SQLite 数据库、网页改过的角色设定）。升级插件只覆盖 `plugin/app/newGeYi/`，**不要动数据目录**。
 
-## 最近版本
+---
 
-- **v2.10.1** 增加群聊机器人过滤和可选的私聊主动搭话，改进会话剧情隔离、共同记忆召回、关系事件与模型渠道故障转移。 [发布说明](docs/RELEASE_v2.10.1.md)
-- **v2.9.20**：缓冲与提炼事务、图片来源校验、发送结果记账、关系历史快照、网关期限与恢复、语音队列和配置并发修复。详见 [发布说明](docs/RELEASE_v2.9.20.md)。
-- **v2.9.19**：旧库迁移、遗忘任务隔离、最终消息转义、完整会话身份与唯一调度执行者修复。
-- **v2.9.18**：关闭 HTTP 会话对系统代理环境变量的隐式继承，并收紧请求等待、重试与故障转移上限。
-- **v2.9.17**：调整兜底渠道策略；兜底渠道自身成功时保留后台恢复重试。
-- **v2.9.16**：加入按失败次数递增的渠道熔断冷却，冷却中的渠道暂时退出候选队列。
-- **v2.9.15**：后台探测期间尊重手动切换，避免覆盖操作者选择。
-- **v2.9.14**：全渠道暂时不可用时采用软降级与延迟恢复探测，并容忍短暂链路抖动。
+## 2. 功能总览：按需选配
 
-更多记录见 [CHANGELOG.md](CHANGELOG.md) 和 `docs/` 中对应设计说明。
+图例：✅ 默认开启　⬜ 默认关闭　💲 会产生外部调用费用　🔧 需要额外准备
 
-## 测试
+### 核心（建议保持开启）
 
-在项目目录运行离线测试套件：
+| 功能 | 作用 | 默认 | 主要开关 | 说明 |
+|---|---|---|---|---|
+| 被动回复 | 被 @ 或叫到名字时回复 | ✅ | `passive_enabled` `triggers` | 群聊与私聊 |
+| 群聊主动搭话 | 在群里偶尔自然插话 | ✅（影子模式） | `active_enabled` `active_shadow` | 影子模式只记录“本来会说什么”，不真发；确认频率合适后用 `搭话影子关` 放行 |
+| 多渠道模型网关 | 按优先级路由、故障转移、熔断、手动切换、前后台分离 | ✅ | `providers` `failover` | [第 4 节](#4-模型渠道配置)、[docs/CIRCUIT_BREAKER_v2.9.16.md](docs/CIRCUIT_BREAKER_v2.9.16.md) |
+| 长期记忆 | 事实 / 印象 / 群摘要 / 自身记忆，可查看与删除 | ✅ | `memory_enabled` `memory_curator_enabled` | 后台模型整理，成本低；私聊记忆单独开关见下 |
+| 共同经历与约定 | 把“一起做过的事 / 答应过的事”分开记住并自然提起 | ✅ | `memory_episodes_enabled` | 指令：`共同经历` `我的约定` |
+| 输出安全审计 | 拦路径/密钥泄露、思考泄露、上游报错外泄 | ✅ | `reply_audit_enabled` `meta_leak_guard_enabled` | 命中即整条不发或重问，见 [docs/META_LEAK.md](docs/META_LEAK.md) |
+| 自我保护静默 | 遇到骚扰/谩骂可自行退场 | ✅ | `rest_enabled` | 骰主可 `解除静默` |
 
-```powershell
-python tools/run_webui_tests.py
+### 私聊陪伴与关系
+
+| 功能 | 作用 | 默认 | 主要开关 | 说明 |
+|---|---|---|---|---|
+| 私聊 | 开放私聊对话 | ⬜ | `private_enabled` | 打开前先看 [第 7 节](#7-数据隐私与安全)的数据说明 |
+| 私聊记忆 | 私聊内容进入长期记忆 | ⬜ | `memory_private_enabled` | 涉及持久化用户数据，按需打开 |
+| 好感度 / 关系阶段 | 六阶段（陌生→特别的人）限制亲密程度，数值由代码持有、模型改不了 | ⬜ | `galgame_enabled` `galgame_shadow` | 先开影子模式观察评分，再放行；难度可在调试台调，见 [docs/GALGAME_UX_UPGRADE_v2.11.md](docs/GALGAME_UX_UPGRADE_v2.11.md) |
+| 主动私聊 | 心动及以上的用户，她偶尔主动来找；升段剧情主动开场 | ⬜ | `private_active_enabled` | 默认同意、可「关闭主动私聊」退出；文案由模型随机小事发挥，失败退回固定文案，见 [docs/PRIVATE_ACTIVE.md](docs/PRIVATE_ACTIVE.md) |
+| 作息（休眠） | 睡前犯困收尾，睡着后只应一句 | ⬜ | `sleep_enabled` `sleep_window` | [docs/SLEEP.md](docs/SLEEP.md) |
+
+### 世界观与剧情
+
+| 功能 | 作用 | 默认 | 主要开关 | 说明 |
+|---|---|---|---|---|
+| 世界书 | 关键词触发的设定条目，支持阶段门槛 / 范围 / 每日谈资 | ⬜ | `worldbook_enabled` | 内容在 `data/worldbook.json`（仓库里只有最小示例，换成你自己的） |
+| 剧情模式 | 切到独立的“篇章”记忆空间，剧情不污染日常记忆 | ✅ | 指令 `剧情模式开/关` `新建剧情` | 只是切换记忆空间 + 世界书检索；私聊本人可切，群聊的篇章是大家共用的，需群管/管理员切换 |
+| 沉浸模式 | 玩家扮演自设角色与她共演；亲密尺度仍随好感阶段 | ✅（仅私聊） | `immersion_enabled` | [docs/IMMERSION_MODE.md](docs/IMMERSION_MODE.md) |
+| 旁白 | 沉浸里的“跑团主持人”，推进剧情，每日有次数上限 | ✅（仅私聊） | `narrator_enabled` `narrator_daily_limit` | [docs/NARRATOR.md](docs/NARRATOR.md) |
+| 篇章小结 | 离开篇章时留一份小结，回日常也记得“演过的故事” | ✅ | `story_recap_enabled` | [docs/STORY_RECAP.md](docs/STORY_RECAP.md) |
+
+### 多媒体（按需）
+
+| 功能 | 作用 | 默认 | 主要开关 | 额外准备 |
+|---|---|---|---|---|
+| 图片理解 | 能看群里/私聊发的图 | ✅ | `image_enabled` | 渠道模型需支持视觉 |
+| 表情包 | 回复里按时机插入表情图 | ✅ | `emote_enabled` | 🔧 仓库带了一套作者自用的示例表情（`data/emote/`，清单 `data/emotes.json`），建议换成你自己的；`加载表情包 <文件夹>` 会把名字对得上的图复制到 `plugin/data/newGeYi/emote/`（升级不丢） |
+| 伴生语音 | 回复末尾附日语原声语音 | ✅（没部署 TTS 网关就发不出） | `voice_enabled` `voice_gateway_url` | 🔧 自备 TTS 网关；不用就 `voice_enabled=false` |
+| **生图** | 用户发「自拍 / 画图」，用角色立绘做精确参考出图 | ⬜ | `image_gen_enabled` | 💲🔧 NovelAI 积分站 token + 角色立绘 + Pillow，见 [生图一节](#生图可选) |
+| 主动配图 | 主动私聊后按概率带一张日常图，不占用户额度 | ⬜ | `image_proactive_enabled` | 同上，先测完用户指令再开 |
+
+### 运营与扩展
+
+| 功能 | 作用 | 默认 | 主要开关 | 说明 |
+|---|---|---|---|---|
+| 赞助档位与额度 | 两档赞助者的私聊额度/记忆保护/生图额度，按月计时，到期自动失效 | ⬜（名单为空） | `sponsor_tier1_ids` `sponsor_tier2_ids` `sponsor_expiry` | [docs/SPONSOR_EXPIRY.md](docs/SPONSOR_EXPIRY.md)；调试台有「赞助」页，管理指令 `赞助加/续/删` |
+| 神职头衔守卫 | 把角色自称教皇/大主教等高位神职的话替换成世俗头衔（防 QQ 内容风控） | ✅ | `religion_guard_enabled` | **和原角色设定绑定**；换了别的角色可关掉 |
+| 调试台 | 查看会话/记忆/调用统计，改配置、改角色设定、管理赞助 | ✅ | `panel_local_enabled` | [docs/WEBUI.md](docs/WEBUI.md) |
+
+---
+
+## 3. 选配指南：我想要什么，该开哪些
+
+下面每个场景给出**在 `config.json` 里改的最小配置**（没写的键保持默认）。配置也都能在调试台里改。
+
+### A. 只想要一个会聊天的群聊角色（最小可用）
+
+```json
+{
+  "providers": [{"name": "main", "endpoint": "https://api.example.com/v1/chat/completions",
+                 "model": "your-model", "api_key": "", "priority": 1, "protocol": "openai", "kinds": ["chat"]}],
+  "owner_ids": ["你的QQ号"],
+  "triggers": ["角色名"]
+}
 ```
 
-该入口使用临时隔离状态目录，并在缺少 `requests` 时提供离线测试桩。若依赖已安装且仓库目录名为 `newGeYi`，也可从其上一级运行 `python -m unittest discover -s newGeYi/tests -v`。测试不需要真实模型密钥。
+被动回复、记忆、图片理解、输出审计都按默认工作；群聊主动搭话处于影子模式，不会打扰群友。
 
-本地图片仅在 `image_local_allowed_roots` 配置可信缓存目录后读取，默认空列表。语音待处理容量默认为全局8、会话1，有效期30秒。
+### B. 再加上私聊陪伴 + 好感度
+
+```json
+{ "private_enabled": true, "memory_private_enabled": true,
+  "galgame_enabled": true, "galgame_shadow": true, "worldbook_enabled": true }
+```
+
+建议流程：先开 `galgame_shadow`（评审照跑、记流水，但分数不生效）观察几天，再发 `好感度影子关` 放行。
+给后台任务（记忆提炼 / 场景纸条 / 好感评审）配一个**便宜的后台渠道**（`kinds` 写 `["memory_curate","scene","affection"]`），聊天渠道和后台渠道互不拖累，见 [第 4 节](#4-模型渠道配置)。
+
+### C. 想要剧情玩法（沉浸模式 + 旁白）
+
+在 B 的基础上不需要额外配置：私聊里发 `沉浸模式开`，用 `设定角色 / 设定场景 / 设定关系 / 设定约定` 写设定，再用 `旁白 想发生的事` 推进。
+想限制成本：调 `narrator_daily_limit`（每人每天旁白次数）。
+
+### D. 想让她主动来找人
+
+```json
+{ "private_enabled": true, "galgame_enabled": true, "private_active_enabled": true }
+```
+
+只对「心动」及以上阶段的用户生效，默认间隔 3 天 / 2 天、夜间 23:00–08:00 不打扰、连续 2 次没回应就停；用户随时发 `关闭主动私聊` 退出。
+上线前请先确认你接受“她会真的给用户发消息”。想先看效果，用 `tools/probe_private_active.py` 做真模型验收（只生成文案，不会发给任何人）。
+
+### E. 想要生图（可选）
+
+见下一节。
+
+### F. 想关掉某些东西
+
+| 想关 | 配置 |
+|---|---|
+| 群聊主动搭话 | `active_enabled: false` |
+| 语音 | `voice_enabled: false` |
+| 表情包 | `emote_enabled: false` |
+| 神职头衔守卫（换角色时） | `religion_guard_enabled: false` |
+| 沉浸 / 旁白 | `immersion_enabled: false` / `narrator_enabled: false` |
+| 本地调试台 | `panel_local_enabled: false`（OlivOS 1.0+ 走原生插件页面时可关） |
+
+### 生图（可选）
+
+流程：画面导演（聊天用的前台模型）读取“她此刻的处境”（时间、作息、关系阶段、最近对话、状态纸条）写 NovelAI 提示词 → 本地规则校验（分级/世界观/按阶段分档）→ 带角色立绘做**精确参考**出图 → 转 JPEG 发送。
+群聊里的图只出普通级；带私密感的衣着只在私聊里按好感阶段放行；内衣款默认任何阶段都不画（`image_allow_intimate`）。
+
+**需要准备：**
+
+1. **NovelAI 开放接口 token**（`uai_` 开头，积分站生成）：写进环境变量 `GEYI_NAI_TOKEN`，或配置 `image_nai_api_key`，
+   或把 `{"nai": "<token>"}` 放进 `plugin/data/NovelAIPainterV9/data/api_keys.json`（与同作者的画图插件共用）。
+2. **角色立绘**：把 `standard.jpg`（必需）、可选的 `travel.jpg` / `ceremony.jpg` 放进 `data/portraits/`，见 [data/portraits/README.md](data/portraits/README.md)。
+   **没有 `standard.jpg` 时生图不会开放。** 仓库不附带任何角色立绘。
+3. 换成自己的角色后，修改 `imagegen/portraits.py`（三款服装描述与“锚点标签”）和 `imagegen/prompt_writer.py` 开头 `SYSTEM_PROMPT` 里对角色与世界观的描述，
+   然后用 `python tools/probe_imagegen.py --dry`（只写提示词，不花积分）和不带 `--dry` 的版本**亲眼看图**验收。
+
+**开关与额度：**
+
+```json
+{ "image_gen_enabled": true,
+  "image_gen_group_enabled": true,
+  "image_daily_quota_tier1": 3, "image_daily_quota_tier2": 5 }
+```
+
+用户指令：`歌伊自拍`、`歌伊画图 <想看的画面>`、`歌伊画图额度`。**仅赞助者可用**（二档每天 5 张、一档每天 3 张，骰主不限，额度按发指令的人计）；
+没有可顺着画的上下文时，「自拍」会画一张简单的房间自拍占位。`image_gen_group_enabled=false` 可以只在私聊开放；角色处在作息睡眠时段（非管理员）或自我保护静默期时不接生图；主动配图一律只出普通级，每人每天最多一张。每张约 5 积分（精确参考）、耗时约 20–40 秒，走独立线程池，不占聊天线程。
+全部配置键见 [docs/IMAGEGEN.md](docs/IMAGEGEN.md) 和调试台「歌伊生图」分组。
+
+---
+
+## 4. 模型渠道配置
+
+两种方式：
+
+- **单渠道**（简单）：`api_endpoint` / `api_key` / `fast_model`。`providers` 为空时使用。
+- **多渠道**（推荐）：`providers` 数组，按 `priority` 从小到大尝试，掉线时自动故障转移，连续失败进入熔断冷却。每个渠道：
+
+```json
+{
+  "name": "main-chat",
+  "endpoint": "https://api.example.com/v1/chat/completions",
+  "model": "your-chat-model",
+  "protocol": "openai",
+  "priority": 1,
+  "timeout": 30,
+  "kinds": ["chat"],
+  "api_key": ""
+}
+```
+
+要点：
+
+- `protocol`：`openai`（`/v1/chat/completions`）或 `anthropic`（`/v1/messages`）。
+- **前后台分离**：`kinds` 含 `chat` 的渠道服务前台（聊天、主动搭话、旁白、生图提示词）；含 `memory_curate` / `scene` / `affection` 的渠道服务后台（记忆提炼、场景纸条、好感评审）。
+  两条通道各自故障转移、互不影响；后台任务建议用便宜的模型。`background_provider_order` 可指定后台渠道顺序。
+- **管理员账号**也可以用环境变量 `GEYI_OWNER_IDS`（逗号分隔）提供。
+- **密钥不要写进仓库**：`api_key` 留空，用环境变量 `GEYI_KEY_<渠道名大写>`（渠道名里的非字母数字会换成下划线，例如渠道 `main-chat` 对应 `GEYI_KEY_MAIN_CHAT`），或单渠道的 `GEYI_API_KEY`。
+- **兜底渠道**（`failover.last_resort_provider`）必须是非主力渠道，全部掉线时才会用。
+- **成本上限**：代码里的 `daily_call_budget` / `daily_output_token_budget` 默认几乎不限（作者自己的部署值），示例配置给了保守的 500 次 / 10 万 token，请按自己的预算调整；调试台「用量」页能看每天实际消耗。
+- **思考型模型**（带推理的模型）的推理 token 也计入输出上限，写一句短话都可能要上千 token：全局的 `fast_max_tokens`（默认 8192）以及各功能自己的 `*_max_tokens`（例如 `private_active_llm_max_tokens`、`narrator_max_tokens`）都别设太小，否则正文会被截断。
+- 管理指令：`渠道状态`、`切换渠道 <名称/序号>`、`切换渠道 自动`。
+
+---
+
+## 5. 角色设定、世界书与素材
+
+- **角色设定**：包内 `data/role_prompt.txt` 是**出厂最小示例**，换成你自己的角色。运行时优先读 `plugin/data/newGeYi/role_prompt.webui.txt`
+  （调试台“角色”页保存的就是它），没有才读包内文件；改完发 `重载设定`。
+- **世界书**：`data/worldbook.json`（同样是最小示例）。条目支持关键词触发、`min_stage`/`max_stage`（阶段门槛，低阶段不会进 prompt）、
+  `scope`（private/group）、`topic`（每日谈资池）。开启需要 `worldbook_enabled: true`，改完发 `世界书重载`。
+- **表情包**：`data/emotes.json`（名称 → 文件 → 使用时机）+ 图片。查找顺序是状态目录 `plugin/data/newGeYi/emote/`、OlivOS 释放目录、包内 `data/emote/`。仓库自带的 22 张是作者自用的示例，换成自己的：改 `emotes.json`，再 `加载表情包 <文件夹>`（按文件名匹配，复制到状态目录），之后 `表情包状态` 检查缺漏。
+- **立绘**（仅生图用）：`data/portraits/`，见上。
+- 提示词和世界书是你的产品内容，请自行修改；仓库只提供框架与示例。
+
+---
+
+## 6. 常用指令
+
+**任何人：** `歌伊菜单` · `歌伊状态` · `我的记忆` / `删除记忆 <序号>` / `忘了我` · `共同经历` / `我的约定` · `叫我 <名字>` · `世界书状态` · `剧情模式开/关` · `歌伊自拍` / `歌伊画图 <画面>` / `歌伊画图额度`
+
+**私聊里（发 `歌伊私聊菜单` 看全部）：** `关系`（看她现在怎么看你，不给数字）· `今日额度` · `新建剧情 / 续接剧情 / 剧情篇章 / 剧情回顾` ·
+`沉浸模式开/关` `沉浸状态` `设定角色/场景/关系/约定 <内容>` · `旁白 <想发生什么>` `旁白 继续` `旁白 重来` `撤回旁白` `剧情摘要` ·
+`允许主动私聊` / `关闭主动私聊` / `主动私聊状态` · `暂时安静` / `恢复陪聊`
+
+**骰主（`owner_ids` 里的人，或 OlivaDice 骰主名单里的人；发 `歌伊管理菜单` 看全部）：** `渠道状态` / `切换渠道 <名称/序号/自动>` · `好感度开/关` `好感度影子开/关` `关系详情 <QQ>` `关系设置 <QQ> <0-5>` ·
+`搭话影子开/关` · `赞助名单` `赞助加 <QQ> [1/2] [月数]` `赞助续 <QQ> <±月数>` `赞助删 <QQ>` · `休眠开/关` · `语音状态` · `表情包状态` · `面板地址` · `解除静默` · `重载设定` `世界书重载`
+
+**群管或骰主：** `本群被动开/关` `本群主动开/关` · `查看群背景` / `设置群背景 <文本>` · `本群其他AI 添加/删除/列表/清空` · `ai过滤 高/低/关`
+
+---
+
+## 7. 数据、隐私与安全
+
+- **全部数据存本机**：`plugin/data/newGeYi/` 下的 SQLite 数据库 + `config.json`。没有任何遥测，唯一的外部调用是你配置的模型 / NovelAI / TTS 接口。
+- **用户数据**：记忆、关系（好感）流水、对话记录都会持久化。用户发 `忘了我` 可清除自己的记忆与关系数据；管理员可 `导出记忆`。
+  启用私聊、私聊记忆、好感度前，请先确认你的数据保留与告知方式合规。
+- **密钥**：`config.json` 会含渠道密钥，**不要提交或外发**（仓库 `.gitignore` 已排除）。优先用环境变量。
+- **调试台**：本地面板只监听 `127.0.0.1`，访问路径带每次启动随机的令牌；OlivOS 1.0+ 用原生插件页面时可 `panel_local_enabled: false`。
+  不要把调试台端口映射到公网。
+- **内容风险**：QQ 对机器人内容和图片有风控。输出审计、神职头衔守卫、生图的分级规则都是在降低风险，但不能替代你对角色设定和运营场景的判断。
+  生图默认只出普通级，内衣款默认不画。
+- **主动行为**：主动私聊、主动配图会真的给用户发消息，默认关闭；打开前先用离线验收工具看效果。
+
+---
+
+## 8. 开发与测试
+
+```powershell
+# 全量离线测试（首选入口）：用临时隔离状态目录，缺 requests 时自动注入离线桩；不需要真实密钥
+python tools/run_webui_tests.py
+
+# 好感度状态机模拟：各类玩家要几天（在 plugin/app 目录下运行，并先把 GEYI_DATA_DIR 指向临时目录，原因见下一条）
+set GEYI_DATA_DIR=%TEMP%\geyi_sim
+python -m newGeYi.tools.simulate_affection
+```
+
+- **导入即副作用**：`import newGeYi` 会在模块级构造运行时并写默认配置。临时脚本在 import 前**必须先设 `GEYI_DATA_DIR`** 指向临时目录。
+- 真模型验收工具（只读配置、不发消息）：`tools/probe_private_active.py`（主动私聊文案）、`tools/probe_imagegen.py`（生图画面导演 + 出图）。
+- 目录：`context/` 提示词与上下文 · `memory/` 记忆/世界书/篇章 · `relationship/` 好感度 · `routing/` 命令与路由 · `runtime/` 运行时与调度 ·
+  `providers/` 模型网关 · `presentation/` 渲染与审计 · `imagegen/` 生图 · `voice/` 语音 · `webui/` 调试台 · `storage/` SQLite · `tests/` 测试 · `docs/` 说明文档。
+- 版本规则：小升级加最后一位，新增模块/功能块加倒数第二位；`config.PLUGIN_VERSION` 与 `app.json` 的 `version` 必须一致。
+
+---
+
+## 9. 文档索引与版本记录
+
+文档：[docs/WEBUI.md](docs/WEBUI.md) 调试台 · [docs/IMMERSION_MODE.md](docs/IMMERSION_MODE.md) 沉浸模式 · [docs/NARRATOR.md](docs/NARRATOR.md) 旁白 ·
+[docs/STORY_RECAP.md](docs/STORY_RECAP.md) 篇章小结 · [docs/PRIVATE_ACTIVE.md](docs/PRIVATE_ACTIVE.md) 主动私聊 · [docs/IMAGEGEN.md](docs/IMAGEGEN.md) 生图 ·
+[docs/SPONSOR_EXPIRY.md](docs/SPONSOR_EXPIRY.md) 赞助时限 · [docs/SLEEP.md](docs/SLEEP.md) 作息 · [docs/META_LEAK.md](docs/META_LEAK.md) 思考泄露防护 ·
+[docs/CUSTOM_ALIAS.md](docs/CUSTOM_ALIAS.md) 自定义称呼 · [docs/PRIVATE_MEMORY_SHARE.md](docs/PRIVATE_MEMORY_SHARE.md) 私聊记忆共享 ·
+渠道故障转移系列：[熔断](docs/CIRCUIT_BREAKER_v2.9.16.md) · [软降级](docs/FAILOVER_SOFT_HOLD_v2.9.14.md) · [手动切换](docs/FAILOVER_MANUAL_PRIORITY_v2.9.15.md) · [兜底策略](docs/FALLBACK_POLICY_v2.9.17.md)
+
+### 近期更新（完整记录见 [CHANGELOG.md](CHANGELOG.md)）
+
+- **v2.17.x**　生图：「歌伊自拍 / 歌伊画图」+ 主动配图，画面导演 + NovelAI 精确参考，赞助额度；自拍先找上下文、没有就画房间占位；世界书补充条目。
+- **v2.16.0**　生图原型：画面导演、立绘三款、锚点标签与验收工具。
+- **v2.15.x**　周期性主动私聊改为「随机小事 + 模型发挥」+ 本地校验；思考泄露：规则回声识别 + 重问 + 取台词。
+- **v2.14.x**　前后台模型路由彻底分离；升心动的「雷声里的那扇门」事件；普通剧情模式不再拦住升段开场白。
+- **v2.13.0**　心动及以上主动私聊、升段剧情主动发起、补触发巡检。
+- **v2.12.x**　旁白（沉浸篇章里的跑团主持人）；共同经历/约定治理；修复私聊记忆提炼整批作废。
+- **v2.11.0**　沉浸模式、篇章小结、赞助按月计时。
+- **v2.10.x**　共同经历与约定记忆；私聊好感度复读判定修复。
+- **v2.9.x**　关系系统、作息、神职头衔守卫、渠道熔断与软降级、赞助档位、调试台。
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。

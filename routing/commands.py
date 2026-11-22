@@ -13,6 +13,8 @@ import time
 from .. import config as plugin_config
 from ..config import SKIP_ACTIVE
 from ..context import aliases
+from ..memory import immersion as immersion_mod
+from ..memory import story_ledger, story_recap
 from ..memory.exporter import export_memory
 from ..memory.repository import SHARE_OVERRIDE_PREFIX
 from ..memory.spaces import (SPACE_PREFIX, current_space, ensure_space, list_stories, new_story,
@@ -24,6 +26,7 @@ from ..presentation.renderer import escape_message_text
 from ..presentation.renderer import load_emote_table  # noqa: F401  （保留导出）
 from ..runtime import sponsors
 from . import group_other_ai
+from .private_active import KEY_CONSENT
 
 logger = logging.getLogger('newGeYi.commands')
 
@@ -43,6 +46,7 @@ KIND_LABELS = {
     'passive': '被动回复',
     'memory_curate': '记忆提炼',
     'affection': '好感评审',
+    'narrator': '旁白',
     'chat': '聊天',
 }
 
@@ -70,6 +74,12 @@ STORY_SWITCH_COMMANDS = frozenset((
     '剧情模式开', '开启剧情模式', '进入剧情模式', '探索模式开', '开启探索模式', '故事模式开',
     '剧情模式关', '关闭剧情模式', '退出剧情模式', '探索模式关', '关闭探索模式', '故事模式关',
 ))
+# 沉浸篇章指令（docs/IMMERSION_MODE.md）。只做私聊。
+IMMERSION_ON_COMMANDS = ('沉浸模式开', '开启沉浸模式', '进入沉浸模式', '沉浸开')
+IMMERSION_OFF_COMMANDS = ('沉浸模式关', '关闭沉浸模式', '退出沉浸模式', '沉浸关')
+IMMERSION_STATUS_COMMANDS = ('沉浸模式', '沉浸状态', '沉浸设定', '沉浸模式状态')
+IMMERSION_GROUP_DENY = '沉浸模式目前只支持私聊哦～想演一段只属于我们的故事，私聊我试试吧。'
+# 注意：这是给玩家看的逐字文案，2026-11-17 由 lead 审核定稿，不要再润色。
 GROUP_STORY_SWITCH_DENY = (
     '群里的剧情篇章是大家共用的，要群管或骰主才能开启、切换或暂停哦～想一个人开新篇章的话，可以私聊我试试。'
 )
@@ -145,6 +155,9 @@ class CommandRouter:
         2026-11-12 拆分：以前一张菜单把骰主/群管的 20 多条指令和用户指令混在一起，
         普通用户在群里发一次「歌伊菜单」会刷掉半屏，还是别人的开关说明。
         现在管理指令整体挪到「歌伊管理菜单」（`_cmd_admin_menu`），这里只留一句指路。
+
+        2026-11-21 再拆一次：私聊专用的玩法（关系、篇章、沉浸、旁白、主动私聊……）越来越多，
+        整体挪到二级菜单「歌伊私聊菜单」（`_cmd_private_menu`），这里同样只留一句指路。
         """
         lines = [
             f'--- 歌伊菜单 v{plugin_config.PLUGIN_VERSION} ---',
@@ -152,11 +165,11 @@ class CommandRouter:
             '[状态] 歌伊状态 | 今日用量',
             '[对话] 我的记忆 / 查看记忆 | 删除记忆 <序号> | 忘了我',
             '[共同记忆] 共同经历 | 我的约定 | 删除经历/约定 ID | 纠正经历/约定 ID 内容 | 完成/取消约定 ID',
-            '[篇章] 剧情篇章 | 新建剧情 名称 | 续接剧情 编号 | 重开剧情 名称',
             '[称呼] 叫我 <名字> | 我的称呼',
-            '[私聊] 关系（看看她现在怎么看你） | 今日额度 | 群聊记忆开/关（私聊里要不要带上群里的事）',
             '[世界书] 世界书状态 | 剧情模式 | 剧情模式开/关（探索歌伊的世界与故事）',
+            '[生图] 歌伊自拍 | 歌伊画图 想看的画面 | 歌伊画图额度（群聊私聊都能用）',
             '',
+            '私聊里还有更多玩法（好感关系、剧情篇章、沉浸模式、旁白、主动私聊……）：私聊发「歌伊私聊菜单」',
             '群管和骰主的指令：发「歌伊管理菜单」',
         ]
         # 2026-11-11 骰主反转了 11-08 的「菜单里不放赞助内容」：
@@ -167,6 +180,21 @@ class CommandRouter:
         thanks = self._sponsor_thanks_line()
         if thanks:
             lines.extend(['', thanks])
+        return '\n'.join(lines)
+
+    def _cmd_private_menu(self, msg: IncomingMessage) -> str:
+        """二级菜单：私聊专用的玩法。公开菜单只留一句指路，免得越加越长。"""
+        lines = [
+            f'--- 歌伊私聊菜单 v{plugin_config.PLUGIN_VERSION}（私聊里用）---',
+            '',
+            '[关系] 关系（看看她现在怎么看你） | 今日额度 | 群聊记忆开/关（私聊里要不要带上群里的事）',
+            '[篇章] 剧情篇章 | 新建剧情 名称 | 续接剧情 编号 | 重开剧情 名称 | 剧情回顾 [编号] | 删除回顾 编号',
+            '[沉浸] 沉浸模式开/关（扮演自设角色，和她演一段故事） | 沉浸状态 | 设定角色/场景/关系/约定 内容',
+            '[旁白] 旁白 <想发生什么> | 旁白 继续 | 旁白 重来 [方向] | 撤回旁白 | 剧情摘要（沉浸剧情里的跑团主持人）',
+            '[陪聊] 允许主动私聊 | 关闭主动私聊 | 主动私聊状态 | 暂时安静 | 恢复陪聊 | 陪聊状态 | 陪聊模式 热情/自然/专注',
+            '',
+            '回到主菜单：发「歌伊菜单」',
+        ]
         return '\n'.join(lines)
 
     def _cmd_admin_menu(self, msg: IncomingMessage) -> str:
@@ -199,7 +227,7 @@ class CommandRouter:
             '[表情] 表情包状态 | 开启/关闭表情包 | 加载表情包 <路径> | 表情包重载',
             '[语音] 语音状态 | 测试语音 [情绪] [日文] | 开启/关闭语音 | 语音重载',
             '[作息] 休眠状态 | 休眠开/关 | 休眠时间 <HH:MM-HH:MM> | 休眠重置',
-            '[赞助] 赞助名单 | 赞助加 <QQ> [1/2] | 赞助删 <QQ>',
+            '[赞助] 赞助名单 | 赞助加 <QQ> [1/2] [月数] | 赞助续 <QQ> <±月数> | 赞助删 <QQ>',
             '',
             f'当前渠道: {channel}',
             f'世界书: {wb_state} | 主动搭话: {active_state} | 自动记忆: {memory_state}',
@@ -442,7 +470,16 @@ class CommandRouter:
         gateway = getattr(self.r, 'gateway', None)
         if gateway is None:
             return '网关未初始化'
-        return gateway.status_text()
+        # The facade keeps user-facing channel switching on the foreground lane;
+        # background jobs have their own independent route and status.
+        foreground = getattr(gateway, 'foreground', None)
+        background = getattr(gateway, 'background', None)
+        if foreground is None or background is None:
+            return gateway.status_text()
+        front_text = foreground.status_text()
+        back_text = background.status_text()
+        return ('【前台对话渠道】\n' + front_text + '\n\n'
+                '【后台任务渠道】\n' + back_text)
 
     def _cmd_memory_status(self, msg: IncomingMessage) -> str:
         """骰主可查：她到底记住了什么（含别人的事实，所以限主人）。"""
@@ -542,24 +579,33 @@ class CommandRouter:
     def _cmd_sponsor_list(self, msg: IncomingMessage) -> str:
         cfg = self.r.config
         lines = ['--- 赞助档位 ---']
+        rows = sponsors.describe(cfg)
+        store = getattr(self.r, 'store', None)
+        try:
+            names = store.latest_sender_names([r['user_id'] for r in rows]) if store is not None else {}
+        except Exception:  # noqa: BLE001
+            names = {}
         for tier in (1, 2):
-            key = self._sponsor_key(tier)
-            ids = sorted(sponsors.id_set(cfg, key))
-            quota = int(sponsors.quota_for(cfg, ids[0])) if ids else 0
-            lines.append('%s：%d 人%s' % (
-                sponsors.TIER_NAMES[tier], len(ids),
-                ('（额度 %d）' % quota) if ids else ''))
-            lines.extend('  · ' + uid for uid in ids[:30])
-            if len(ids) > 30:
-                lines.append('  …另有 %d 人' % (len(ids) - 30))
-        legacy = sorted(sponsors.id_set(cfg, 'sponsor_ids'))
-        if legacy:
-            lines.append('旧名单 sponsor_ids（按一档算）：%d 人' % len(legacy))
+            members = [r for r in rows if r['tier'] == tier]
+            active = [r for r in members if r['status'] != 'expired']
+            quota = int(sponsors.quota_for(cfg, active[0]['user_id'])) if active else 0
+            lines.append('%s：有效 %d 人%s%s' % (
+                sponsors.TIER_NAMES[tier], len(active),
+                ('（额度 %d）' % quota) if active else '',
+                ('，已到期 %d 人' % (len(members) - len(active))) if len(members) > len(active) else ''))
+            for row in members[:30]:
+                nick = names.get(row['user_id'])
+                lines.append('  · %s%s  %s' % (
+                    row['user_id'], ('（%s）' % self._plain_command_text(nick)) if nick else '',
+                    self._sponsor_state_text(row)))
+            if len(members) > 30:
+                lines.append('  …另有 %d 人' % (len(members) - 30))
         beta = sorted(sponsors.id_set(cfg, 'beta_ids'))
         if beta:
             lines.append('内测额外名单：%d 人' % len(beta))
         lines.append('')
-        lines.append('加：赞助加 <QQ> [1/2]   删：赞助删 <QQ>')
+        lines.append('加/续：赞助加 <QQ> [1/2] [月数]（默认 1 个月）   续/减：赞助续 <QQ> <±月数>   删：赞助删 <QQ>')
+        lines.append('到期不删名单，只是权益失效；续上即恢复。面板「赞助」页也能操作。')
         lines.append('两档都免拥挤期收紧；额度 %d / %d 条'
                      % (int(cfg.get('private_daily_quota_sponsor_tier1', 100) or 0),
                         int(cfg.get('private_daily_quota_sponsor_tier2', 120) or 0)))
@@ -574,61 +620,93 @@ class CommandRouter:
         return '\n'.join(lines)
 
     @staticmethod
+    def _sponsor_state_text(row: dict) -> str:
+        """名单里一行的状态：有效到几号 / 已到期 / 长期。"""
+        if row['status'] == 'permanent':
+            return '长期有效'
+        if row['status'] == 'expired':
+            return '已到期（%s）' % row['expires']
+        return '到 %s（还剩 %d 天）' % (row['expires'], row['days_left'])
+
+    @staticmethod
+    def _parse_months(token: str):
+        """`3` / `+3` / `-1` / `3月` / `3个月` → int；不是月数返回 None。"""
+        text = str(token or '').strip()
+        for suffix in ('个月', '月'):
+            if text.endswith(suffix):
+                text = text[:-len(suffix)]
+        sign = -1 if text.startswith('-') else 1
+        digits = text.lstrip('+-')
+        if not digits.isdigit():
+            return None
+        return sign * int(digits)
+
+    @staticmethod
     def _parse_sponsor_arg(arg: str) -> tuple:
+        """`<QQ> [档位] [月数]` → (uid, tier, months)。
+
+        两个参数时第二个按**档位**读（沿用旧写法 `赞助加 123 2`）；要写月数必须三个参数：
+        `赞助加 123 2 3` = 二档、3 个月。解析失败 uid 为空；档位非法 tier 为 0；月数非法 months 为 None 且 tier=-1。
+        """
         parts = str(arg or '').split()
-        if not parts:
-            return '', 0
+        if not parts or not parts[0].strip().isdigit():
+            return '', 0, None
         uid = parts[0].strip()
-        if not uid.isdigit():
-            return '', 0
-        alias = parts[1].strip() if len(parts) > 1 else ''
-        return uid, CommandRouter._TIER_ALIAS.get(alias, 0)
+        tier = CommandRouter._TIER_ALIAS.get(parts[1].strip(), 0) if len(parts) > 1 else 1
+        months = None
+        if len(parts) > 2:
+            months = CommandRouter._parse_months(parts[2])
+            if months is None:
+                return uid, -1, None
+        return uid, tier, months
 
     @plugin_config.config_locked
     def _cmd_sponsor_add(self, msg: IncomingMessage, arg: str) -> str:
-        uid, tier = self._parse_sponsor_arg(arg)
+        uid, tier, months = self._parse_sponsor_arg(arg)
         if not uid:
-            return '格式: 赞助加 <QQ号> [1 或 2]（不写档位按一档算）'
+            return '格式: 赞助加 <QQ号> [1 或 2] [月数]（不写档位按一档、不写月数按 1 个月）'
+        if tier == -1 or (months is not None and not 1 <= months <= sponsors.MAX_MONTHS):
+            return '月数要写 1~%d 的整数，例如「赞助加 %s 2 3」= 二档 3 个月。' % (sponsors.MAX_MONTHS, uid)
         if not tier:
             return '档位只认 1 / 2（或「一档」「二档」）。1 = 6 元档，2 = 20 元档。'
-        cfg = self.r.config
-        changes = {}
-        # 同一人只该出现在一个档位里（档位是累计的，二档已经包含一档的权益），
-        # 所以加进新档时把它从别的名单里摘掉——否则降档后旧权益还在。
-        for key in ('sponsor_ids', self._sponsor_key(1), self._sponsor_key(2)):
-            current = sponsors.id_set(cfg, key)
-            if key == self._sponsor_key(tier):
-                current.add(uid)
-            elif uid in current:
-                current.discard(uid)
-            else:
-                continue
-            changes[key] = sorted(current)
+        # 同一人只该出现在一个档位里（档位是累计的，二档已经包含一档的权益）；
+        # 已在名单里的人再「加」= 续费（月数从当前到期日顺延）。规则统一在 sponsors.plan_member。
+        changes = sponsors.plan_member(self.r.config, uid, tier=tier, months=months if months else 1)
         self._save_and_reload(changes)
         quota = int(sponsors.quota_for(self.r.config, uid))
         extra = ''
         if tier >= 2:
             extra = '，记忆不裁剪 + 记忆召回下限 %d 条 + 内测优先' % int(
                 self.r.config.get('sponsor_fact_floor', 8) or 0)
-        return ('✅ 已加入「%s」\n'
+        row = next(r for r in sponsors.describe(self.r.config) if r['user_id'] == uid)
+        return ('✅ 已加入「%s」，%s\n'
                 '私聊额度 %d，拥挤期不收紧%s\n'
                 '（爱发电那边确认收到钱再加人，别提前加）'
-                % (sponsors.TIER_NAMES[tier], quota, extra))
+                % (sponsors.TIER_NAMES[tier], self._sponsor_state_text(row), quota, extra))
+
+    @plugin_config.config_locked
+    def _cmd_sponsor_renew(self, msg: IncomingMessage, arg: str) -> str:
+        parts = str(arg or '').split()
+        months = self._parse_months(parts[1]) if len(parts) == 2 else None
+        if len(parts) != 2 or not parts[0].isdigit() or not months:
+            return '格式: 赞助续 <QQ号> <月数>（正数续费、负数减月，例如「赞助续 123 1」「赞助续 123 -1」）'
+        uid = parts[0]
+        if abs(months) > sponsors.MAX_MONTHS:
+            return '月数要在 ±%d 以内。' % sponsors.MAX_MONTHS
+        if not sponsors.raw_tier_of(self.r.config, uid):
+            return '这个号不在赞助名单里，先用「赞助加 %s [1/2] [月数]」加入。' % uid
+        self._save_and_reload(sponsors.plan_member(self.r.config, uid, months=months))
+        row = next(r for r in sponsors.describe(self.r.config) if r['user_id'] == uid)
+        return '✅ %s %s%d 个月：%s' % (uid, '续费 ' if months > 0 else '减 ', abs(months),
+                                    self._sponsor_state_text(row))
 
     @plugin_config.config_locked
     def _cmd_sponsor_remove(self, msg: IncomingMessage, arg: str) -> str:
         uid = str(arg or '').strip().split()[0] if str(arg or '').strip() else ''
         if not uid.isdigit():
             return '格式: 赞助删 <QQ号>'
-        changes = {}
-        hit = False
-        for key in ('sponsor_ids', self._sponsor_key(1), self._sponsor_key(2)):
-            current = sponsors.id_set(self.r.config, key)
-            if uid in current:
-                current.discard(uid)
-                changes[key] = sorted(current)
-                hit = True
-        if not hit:
+        changes = sponsors.plan_remove(self.r.config, uid)
+        if changes is None:
             return '这个号不在任何赞助名单里（赞助名单 可看当前成员）'
         self._save_and_reload(changes)
         return '✅ 已把 %s 从赞助名单移除，额度恢复为普通用户' % uid
@@ -772,6 +850,16 @@ class CommandRouter:
         from ..memory.episodes import EpisodeMemory
         return EpisodeMemory(self.r.store, self.r.config)
 
+    PROPOSAL_SHOW = 5          # 「我的约定」里待确认的提议最多展示几条（其余折叠成计数）
+
+    @staticmethod
+    def _episode_display(text) -> str:
+        """整句只是括号里的动作描写时标成「动作：…」，免得读起来像一句没头没尾的话。"""
+        clean = str(text or '').strip()
+        if re.fullmatch(r'[（(【*][^）)】*]*[）)】*]', clean):
+            return '动作：' + clean[1:-1].strip()
+        return clean
+
     def _cmd_episode_list(self, msg: IncomingMessage, kind: str) -> str:
         session_key = msg.session.as_text()
         # 只读命令：只读当前空间，绝不因为查一眼就在新会话里建出篇章
@@ -779,7 +867,9 @@ class CommandRouter:
         uid = str(msg.sender_id or '').strip()
         if not uid:
             return '未获取到你的账号信息。'
-        rows = self._episode_memory().list_for_user(session_key, uid, space_id=space_id, kind=kind, limit=10)
+        # 约定多取一些（60）：待确认的提议要折叠、过期的要单独归类，得先看全才能分组
+        rows = self._episode_memory().list_for_user(
+            session_key, uid, space_id=space_id, kind=kind, limit=10 if kind == 'event' else 60)
         items = rows['events' if kind == 'event' else 'commitments']
         label = '共同经历' if kind == 'event' else '我的约定'
         if not items:
@@ -787,10 +877,31 @@ class CommandRouter:
         lines = [f'【{label} · 当前会话/篇章 · 仅本人】']
         states = {'proposed': '待确认', 'open': '未完成', 'fulfilled': '已完成',
                   'cancelled': '已取消', 'superseded': '已替代'}
-        for row in items:
-            content = row.get('summary' if kind == 'event' else 'content', '')
-            state = '' if kind == 'event' else '（%s）' % states.get(row.get('status'), '待确认')
-            lines.append('%s%s：%s' % (row['id'], state, self._plain_command_text(str(content)[:240])))
+
+        def show(row, with_state=True):
+            content = self._episode_display(row.get('summary' if kind == 'event' else 'content', ''))
+            state = '（%s）' % states.get(row.get('status'), '待确认') if kind != 'event' and with_state else ''
+            return '%s%s：%s' % (row['id'], state, self._plain_command_text(content[:240]))
+
+        if kind == 'event':
+            lines.extend(show(row) for row in items)
+        else:
+            from ..memory.episodes import EXPIRED_RESULT_PREFIX
+            expired = [r for r in items if r.get('status') == 'cancelled'
+                       and str(r.get('result') or '').startswith(EXPIRED_RESULT_PREFIX)]
+            live = [r for r in items if r not in expired]
+            proposed = [r for r in live if r.get('status') == 'proposed']
+            others = [r for r in live if r.get('status') != 'proposed']
+            lines.extend(show(row) for row in others[:10])
+            if not others:
+                lines.append('（现在没有进行中的约定）')
+            if proposed:
+                lines.append(f'—— 待确认的提议（共 {len(proposed)} 条，只显示最近 {self.PROPOSAL_SHOW} 条）——')
+                lines.extend(show(row, with_state=False) for row in proposed[:self.PROPOSAL_SHOW])
+                lines.append('提议还不算数：对方或我明确说一句「我答应你…」才会成立；不想留的发「取消约定 ID」。')
+            if expired:
+                days = int(self.r.config.get('memory_proposal_expire_days', 14) or 0)
+                lines.append(f'（另有 {len(expired)} 条超过 {days} 天未确认的提议已自动过期）')
         noun = '经历' if kind == 'event' else '约定'
         lines.append(f'管理：删除{noun} ID / 纠正{noun} ID 内容'
                      + (' / 完成约定 ID / 取消约定 ID' if kind == 'commitment' else ''))
@@ -1036,24 +1147,34 @@ class CommandRouter:
             f'【剧情探索模式】当前状态：{state_text}',
             f'· 效果：与歌伊对话时，世界书设定注入上限由 {normal_n} 条提升至 {story_n} 条，'
             '自动展开关联设定簇，她也会多聊一些细节与见闻。',
-            '· 话题可从本地世界书已有的线索开始。私聊仍遵循各条目的关系阶段门槛。',
+            '· 可试着聊起的话题线索：',
+            '  1. 清泉镇风物：清泉镇、教会日常、麦穗面包坊、圣职学院、丰收祭典',
+            '  2. 身边的人：好朋友月白、老猎人格伦、同屋修女米娅、莱妮院长、橘猫「面包屑」',
+            '  3. 异世界与本职：治愈粒子与净化术、猎人公会与等级、冒险家协会、外派小队任务',
+            '  4. 历史与传说：天灾、拟灾、渊海、玄门之战（崇）、公会历史、化人与主和派',
+            '  （私聊里随着关系一步步变亲近，还能慢慢解锁她不轻易对外人提起的身世与心愿）',
             '· 指令：发「剧情模式开」开启，「剧情模式关」切回日常模式。',
         ]
         return '\n'.join(lines)
 
     def _cmd_story_mode_toggle(self, msg: IncomingMessage, enabled: bool) -> str:
         session_key = msg.session.as_text()
+        left_story = False
         with self.r.store.transaction():
             if enabled:
                 if current_space(self.r.store, session_key) == 'chat':
                     new_story(self.r.store, session_key)
             else:
+                left_story = current_space(self.r.store, session_key) != 'chat'
                 pause_story(self.r.store, session_key)
             set_story_mode(self.r.store, session_key, msg.sender_id, enabled)
         if enabled:
             return ('📖 已开启剧情模式，当前篇章独立保存经历和约定。\n'
                     '「剧情模式关」暂停；「续接剧情 [编号]」恢复原篇章；「重开剧情 [名称]」另开篇章。')
-        return '✅ 已切回日常聊天，原剧情已暂停。发「续接剧情」可恢复。'
+        text = '✅ 已切回日常聊天，原剧情已暂停。发「续接剧情」可恢复。'
+        if left_story and not msg.is_group:
+            text += '\n这段剧情我会记在心里（发「剧情回顾」可以看）。'
+        return text
 
     def _cmd_story_chapters(self, msg: IncomingMessage) -> str:
         rows = list_stories(self.r.store, msg.session.as_text())
@@ -1063,7 +1184,9 @@ class CommandRouter:
         lines = ['【当前会话的剧情篇章】']
         for idx, row in enumerate(rows, 1):
             suffix = '（当前）' if row['space_id'] == active else ''
-            lines.append(f'{idx}. {self._plain_command_text(row.get("title"))}{suffix}')
+            kind = ('【沉浸】' if immersion_mod.get_card(
+                self.r.store, msg.session.as_text(), row['space_id']) is not None else '')
+            lines.append(f'{idx}. {kind}{self._plain_command_text(row.get("title"))}{suffix}')
         lines.append('续接剧情 编号 / 新建剧情 名称 / 重开剧情 名称 / 剧情模式关')
         return '\n'.join(lines)
 
@@ -1082,6 +1205,234 @@ class CommandRouter:
                       if row['space_id'] == space_id), '剧情')
         verb = '续接' if resume else '新开'
         return f'📖 已{verb}「{self._plain_command_text(title)}」。经历和约定按当前篇章保存。'
+
+    # ------------- 沉浸篇章 -------------
+    def _try_immersion(self, msg: IncomingMessage, text: str) -> bool:
+        """沉浸篇章指令；不是沉浸指令返回 False（交给后面的分发继续）。
+
+        沉浸篇章 = 带设定卡的剧情篇章：开启复用 new_story，暂停复用 pause_story，
+        续接仍用「续接剧情」，所以这里只负责建卡、改卡和说明。
+        """
+        def match(commands) -> str | None:
+            for cmd in commands:
+                if text == cmd or text.startswith(cmd + ' ') or text.startswith(cmd + '：') \
+                        or text.startswith(cmd + ':'):
+                    return text[len(cmd):].lstrip(' ：:').strip()
+            return None
+
+        field_cmd = next((cmd for cmd in immersion_mod.FIELD_COMMANDS
+                          if text == cmd or text.startswith(cmd + ' ')
+                          or text.startswith(cmd + '：') or text.startswith(cmd + ':')), None)
+        on_arg = match(IMMERSION_ON_COMMANDS)
+        off_arg = match(IMMERSION_OFF_COMMANDS)
+        is_status = text in IMMERSION_STATUS_COMMANDS
+        if on_arg is None and off_arg is None and not is_status and field_cmd is None:
+            return False
+
+        if msg.is_group:
+            self.r.reply(msg, IMMERSION_GROUP_DENY)
+            return True
+        if not self.r.config.get('immersion_enabled', True):
+            self.r.reply(msg, '沉浸模式暂时没有开放哦。')
+            return True
+        session_key = msg.session.as_text()
+        store = self.r.store
+
+        if on_arg is not None:
+            self.r.reply(msg, self._cmd_immersion_on(msg, on_arg))
+        elif off_arg is not None:
+            self.r.reply(msg, self._cmd_immersion_off(msg))
+        elif is_status:
+            self.r.reply(msg, self._cmd_immersion_status(msg))
+        else:
+            field = immersion_mod.FIELD_COMMANDS[field_cmd]
+            arg = text[len(field_cmd):].lstrip(' ：:').strip()
+            space = current_space(store, session_key)
+            label = immersion_mod.FIELDS[field][0]
+            if immersion_mod.get_card(store, session_key, space) is None:
+                self.r.reply(msg, '现在还没进入沉浸剧情，先发「沉浸模式开」吧。')
+            elif not arg:
+                cur = immersion_mod.fields_of(immersion_mod.get_card(store, session_key, space)).get(field)
+                tip = f'{field_cmd} 内容（最多 {immersion_mod.FIELDS[field][2]} 字；发「{field_cmd} 清除」可清掉）'
+                self.r.reply(msg, f'当前{label}：{self._plain_command_text(cur) if cur else "（未设定）"}\n' + tip)
+            else:
+                try:
+                    with store.transaction():
+                        cleaned = immersion_mod.set_field(store, session_key, space, field, arg)
+                except immersion_mod.CardError as exc:
+                    self.r.reply(msg, f'{exc}')
+                else:
+                    if cleaned:
+                        self.r.reply(msg, f'✅ 已记下{label}：{self._plain_command_text(cleaned)}')
+                    else:
+                        self.r.reply(msg, f'✅ 已清除{label}。')
+        return True
+
+    def _cmd_story_recap(self, msg: IncomingMessage, arg: str, delete: bool = False) -> str:
+        """「剧情回顾」：看歌伊在离开剧情时记下的小结；「删除回顾 编号」删掉不想被记住的。"""
+        if msg.is_group:
+            return '剧情回顾只在私聊里提供哦～'
+        session_key = msg.session.as_text()
+        store = self.r.store
+        rows = story_recap.list_recaps(store, session_key)
+        arg = str(arg or '').strip()
+        if delete:
+            if not arg.isdigit() or not 1 <= int(arg) <= len(rows):
+                return '格式：删除回顾 编号（编号见「剧情回顾」；现在共 %d 份）' % len(rows) if rows \
+                    else '现在没有可以删除的小结。'
+            title = rows[int(arg) - 1].get('title') or '剧情'
+            story_recap.delete_recap(store, session_key, int(arg))
+            return '✅ 已删除「%s」的小结，之后聊天不会再提到它。（原来的剧情对话仍保留在篇章里）' % self._plain_command_text(title)
+        if not rows:
+            return ('还没有留下小结的剧情。演完一段剧情（发「沉浸模式关」或「剧情模式关」）退出时，我会把它记下来。')
+        if not arg:
+            return self._plain_command_text(story_recap.format_list(rows))
+        if not arg.isdigit() or not 1 <= int(arg) <= len(rows):
+            return '编号不对，现在共 %d 份，发「剧情回顾」看列表。' % len(rows)
+        row = rows[int(arg) - 1]
+        lines = ['【「%s」的小结】' % (row.get('title') or '剧情'), str(row.get('summary') or '')]
+        pending = story_recap.open_commitments(store, session_key, row['space_id'])
+        if pending:
+            lines.append('剧情里还没完成的约定：' + '；'.join(pending))
+        if row.get('status') != 'ready':
+            lines.append('（这是简略版，后台还在整理，过一会儿再看会更完整。）')
+        return self._plain_command_text('\n'.join(lines))
+
+    # ------------- 旁白（沉浸篇章里的 GM，见 runtime/narrator.py）-------------
+    NARRATOR_MAX_DIRECTION = 200
+
+    def _try_image(self, msg: IncomingMessage, text: str) -> bool:
+        """生图指令（歌伊自拍 / 歌伊画图 <画面> / 歌伊画图额度）；不是则返回 False。群聊私聊都能用，额度由赞助档位决定。"""
+        from ..runtime.image_service import parse_command  # noqa: PLC0415
+        parsed = parse_command(text)
+        if parsed is None:
+            return False
+        service = getattr(self.r, 'image_service', None)
+        if service is None or msg.sender_is_bot:
+            return False
+        kind, arg = parsed
+        reply = service.quota_text(msg) if kind == 'quota' else service.request(msg, arg)
+        if reply:
+            self.r.reply(msg, escape_message_text(reply))
+        return True
+
+    def _try_narrator(self, msg: IncomingMessage, text: str) -> bool:
+        """旁白指令；不是旁白指令返回 False。只做私聊，且必须正处在沉浸篇章里。"""
+        from ..runtime.narrator import AUTO_WORDS, HELP_TEXT
+        arg = None
+        if text in ('旁白',):
+            arg = ''
+        elif text.startswith('旁白 ') or text.startswith('旁白：') or text.startswith('旁白:'):
+            arg = text[2:].lstrip(' ：:').strip()
+        elif text in ('撤回旁白', '旁白撤回', '撤销旁白'):
+            arg = '撤回'
+        elif text == '剧情摘要':
+            arg = None
+        else:
+            return False
+        if msg.is_group:
+            self.r.reply(msg, IMMERSION_GROUP_DENY.replace('沉浸模式', '旁白'))
+            return True
+        store = self.r.store
+        session_key = msg.session.as_text()
+        space = current_space(store, session_key)
+        if (not self.r.config.get('narrator_enabled', True) or not self.r.config.get('immersion_enabled', True)):
+            self.r.reply(msg, '旁白暂时没有开放哦。')
+            return True
+        if immersion_mod.get_card(store, session_key, space) is None:
+            self.r.reply(msg, '旁白只在沉浸剧情里用，先发「沉浸模式开」吧。')
+            return True
+
+        if text == '剧情摘要':
+            ledger = story_ledger.get_ledger(store, session_key, space)
+            summary = str((ledger or {}).get('summary') or '').strip()
+            scene = (ledger or {}).get('scene') or {}
+            bits = [f'{label}{scene[key]}' for key, label in (('place', '地点：'), ('time', '时间：'), ('present', '在场：'))
+                    if str(scene.get(key) or '').strip()]
+            if not summary and not bits:
+                self.r.reply(msg, '旁白还没有写过内容，也没有可摘要的故事。发「旁白 <想发生什么>」开始吧。')
+            else:
+                lines = ['【故事至今】' + (summary or '（对话还在积累，摘要稍后生成）')]
+                if bits:
+                    lines.append('【当前场景】' + '；'.join(bits))
+                self.r.reply(msg, self._plain_command_text('\n'.join(lines)))
+            return True
+
+        if arg == '':
+            used = story_ledger.quota_used(store, str(msg.sender_id))
+            limit = int(self.r.config.get('narrator_daily_limit', 20) or 0)
+            tail = f'\n今天已用 {used}/{limit} 次。' if limit > 0 else ''
+            self.r.reply(msg, HELP_TEXT + tail)
+            return True
+
+        mode, direction = 'narrate', arg
+        if arg == '撤回' or arg.startswith(('撤回', '撤销')):
+            mode, direction = 'retract', ''
+        elif arg.startswith(('重来', '重写')):
+            mode, direction = 'redo', arg[2:].lstrip(' ：:，,').strip()
+        elif arg.strip('。！!~ ') in AUTO_WORDS:
+            mode, direction = 'auto', ''
+        direction = immersion_mod.clean_text(direction)
+        if len(direction) > self.NARRATOR_MAX_DIRECTION:
+            self.r.reply(msg, f'要求太长啦，请控制在 {self.NARRATOR_MAX_DIRECTION} 字以内（现在 {len(direction)} 字）。')
+            return True
+        error = self.r.narrator.submit(msg, direction, mode)
+        if error:
+            self.r.reply(msg, error)
+        elif mode != 'retract':
+            self.r.reply(msg, '🎬 旁白构思中…')
+        return True
+
+    def _cmd_immersion_on(self, msg: IncomingMessage, title: str) -> str:
+        session_key = msg.session.as_text()
+        store = self.r.store
+        with store.transaction():
+            space = current_space(store, session_key)
+            already = immersion_mod.get_card(store, session_key, space) is not None
+            if not already:
+                space = new_story(store, session_key, title[:80] or '沉浸剧情')
+                immersion_mod.create_card(store, session_key, space)
+            set_story_mode(store, session_key, msg.sender_id, True)
+        if already:
+            return '你已经在沉浸剧情里啦。发「沉浸状态」看看现在的设定。'
+        return ('🎭 已进入沉浸模式。这是一段只属于我们的故事，经历和约定单独保存，不会混进日常聊天。\n'
+                '先告诉我你在故事里是谁、我们在哪吧：\n'
+                '「设定角色 内容」「设定场景 内容」「设定关系 内容」「设定约定 内容」（都可以不写，边演边补充也行）。\n'
+                '你可以自由描写你的角色做了什么、周围的环境；我只决定我自己的言行。\n'
+                '「沉浸模式关」暂停，「续接剧情」回到这段故事。')
+
+    def _cmd_immersion_off(self, msg: IncomingMessage) -> str:
+        session_key = msg.session.as_text()
+        store = self.r.store
+        with store.transaction():
+            if immersion_mod.get_card(store, session_key, current_space(store, session_key)) is None:
+                return '现在不在沉浸剧情里。'
+            pause_story(store, session_key)
+            set_story_mode(store, session_key, msg.sender_id, False)
+        return ('✅ 已回到日常聊天，这段沉浸剧情先放着，发「续接剧情」可以接着演。\n'
+                '这段故事我会记在心里，之后聊天也能想起来（发「剧情回顾」可以看我记下了什么）。')
+
+    def _cmd_immersion_status(self, msg: IncomingMessage) -> str:
+        session_key = msg.session.as_text()
+        store = self.r.store
+        space = current_space(store, session_key)
+        card = immersion_mod.get_card(store, session_key, space)
+        if card is None:
+            return ('现在是日常聊天。发「沉浸模式开」可以扮演自己设定的角色，和我一起演一段故事。\n'
+                    '想回到之前的沉浸剧情，发「剧情篇章」看编号，再发「续接剧情 编号」。')
+        fields = immersion_mod.fields_of(card)
+        lines = ['【沉浸剧情】']
+        for key in immersion_mod.FIELD_ORDER:
+            name = immersion_mod.FIELDS[key][0]
+            lines.append(f'· {name}：{self._plain_command_text(fields[key]) if key in fields else "（未设定）"}')
+        cfg = self.r.config
+        if cfg.get('immersion_affection_enabled', True):
+            scale = float(cfg.get('immersion_affection_scale', 0.5) or 0)
+            lines.append(f'· 好感：剧情里的互动也会累积好感（折算为日常的 {scale:g} 倍）；亲昵程度仍按你们现在的关系来。')
+        else:
+            lines.append('· 好感：剧情里的互动不累积好感；亲昵程度仍按你们现在的关系来。')
+        lines.append('指令：设定角色/场景/关系/约定 内容 | 沉浸模式关 | 续接剧情')
+        return '\n'.join(lines)
 
     def _active_story_sessions(self) -> list[str]:
         """当前处于剧情的会话：开关为真的 + 空间停在 story:* 的（两者取并集去重）。"""
@@ -1369,6 +1720,29 @@ class CommandRouter:
             text, self.r.store, session_key, protected_re=None)
         return escape_message_text(masked)
 
+    def _cmd_private_active_consent(self, msg: IncomingMessage, command: str) -> None:
+        session_key = msg.session.as_text()
+        key = KEY_CONSENT + session_key
+        try:
+            if command == '主动私聊状态':
+                value = self.r.store.get_setting(key, '')
+            else:
+                allowed = command == '允许主动私聊'
+                service = getattr(self.r, 'private_active', None)
+                value = '1' if allowed else '0'
+                if service is None:
+                    self.r.store.set_setting(key, value)
+                else:
+                    service.set_consent(session_key, allowed)
+        except Exception:
+            logger.exception('保存或读取主动私聊设置失败')
+            self.r.reply(msg, '暂时无法读取或更新主动私聊设置，请稍后重试。')
+            return
+        label = {'1': '已允许', '0': '已关闭'}.get(
+            value, '默认（好感到了心动及以上，她偶尔会主动来找你；不想被打扰就发「关闭主动私聊」）')
+        suffix = '。当前机器人没有启用主动私聊。' if not self.r.config.get('private_active_enabled') else '。'
+        self.r.reply(msg, '本私聊的主动搭话偏好：' + label + suffix)
+
     def _cmd_group_other_ai(self, msg: IncomingMessage, arg: str) -> str:
         """本群「其他 AI」名单维护：添加 <QQ> <昵称> | 删除 <QQ> | 列表 | 清空。
 
@@ -1404,7 +1778,7 @@ class CommandRouter:
             qq = group_other_ai.normalize_qq(parts[0])
             if not qq:
                 return (f'QQ 号要填 {group_other_ai.QQ_MIN_LEN}-{group_other_ai.QQ_MAX_LEN} 位数字哦，'
-                        f'例如：{OTHER_AI_CMD} 添加 10000 示例助手')
+                        f'例如：{OTHER_AI_CMD} 添加 123456789 小星')
             nickname = group_other_ai.normalize_nickname(parts[1])
             if not nickname:
                 return (f'昵称要 {group_other_ai.NAME_MIN_LEN}-{group_other_ai.NAME_MAX_LEN} 个字符，'
@@ -1562,7 +1936,7 @@ class CommandRouter:
         '添加触发词 ', '删除触发词 ', '加载立绘 ', '加载表情包 ', '设置key ', '切换渠道 ', '切换模型 ',
         '测试语音 ', '.voice test ', '解除静默 ',
         '关系详情 ', '关系设置 ', '关系重置 ',
-        '赞助加 ', '赞助删 ',
+        '赞助加 ', '赞助续 ', '赞助删 ',
         '休眠时间 ',
         '群聊记忆重置 ',
         '称呼重置 ',
@@ -1619,6 +1993,12 @@ class CommandRouter:
                 return True
             self.r.reply(msg, self._cmd_reset_context(msg))
             return True
+        if text in ('允许主动私聊', '关闭主动私聊', '主动私聊状态'):
+            if msg.is_group:
+                self.r.reply(msg, '这个设置请在私聊里调整。')
+            elif not msg.sender_is_bot and msg.sender_id and msg.sender_id == msg.session.target_id:
+                self._cmd_private_active_consent(msg, text)
+            return True
         if not msg.is_group and text in ('暂时安静', '恢复陪聊', '陪聊状态'):
             key = msg.session.as_text()
             quiet_key = 'private_companion:quiet:' + key
@@ -1648,6 +2028,12 @@ class CommandRouter:
         # 公共命令
         if text == '歌伊菜单':
             self.r.reply(msg, self._cmd_menu(msg))
+            return True
+        if text in ('歌伊私聊菜单', '私聊菜单'):
+            if msg.is_group:
+                self.r.reply(msg, '这些是私聊里的玩法，私聊我发「歌伊私聊菜单」就能看到啦～')
+            else:
+                self.r.reply(msg, self._cmd_private_menu(msg))
             return True
         if text in ('歌伊管理菜单', '管理菜单', '管理员菜单', '群管菜单'):
             # 群管或骰主才看得到；普通用户给一句明确的指路，不静默丢弃
@@ -1744,6 +2130,18 @@ class CommandRouter:
             if story_switch:
                 self.r.reply(msg, GROUP_STORY_SWITCH_DENY)
                 return True
+        if self._try_immersion(msg, text):
+            return True
+        if self._try_narrator(msg, text):
+            return True
+        if self._try_image(msg, text):
+            return True
+        if text in ('剧情回顾', '故事回顾') or text.startswith(('剧情回顾 ', '故事回顾 ')):
+            self.r.reply(msg, self._cmd_story_recap(msg, text.split(' ', 1)[1] if ' ' in text else ''))
+            return True
+        if text == '删除回顾' or text.startswith('删除回顾 '):
+            self.r.reply(msg, self._cmd_story_recap(msg, text[4:], delete=True))
+            return True
         for command, resume in (('新建剧情', False), ('重开剧情', False), ('续接剧情', True)):
             if text == command or text.startswith(command + ' '):
                 self.r.reply(msg, self._cmd_story_open(msg, text[len(command):].strip(), resume=resume))
@@ -1820,6 +2218,9 @@ class CommandRouter:
             return True
         if text.startswith('赞助加 '):
             self.r.reply(msg, self._cmd_sponsor_add(msg, text[4:]))
+            return True
+        if text.startswith('赞助续 '):
+            self.r.reply(msg, self._cmd_sponsor_renew(msg, text[4:]))
             return True
         if text.startswith('赞助删 '):
             self.r.reply(msg, self._cmd_sponsor_remove(msg, text[4:]))

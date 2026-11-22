@@ -28,7 +28,7 @@ DATA_DIR_NAME = 'newGeYi'
 # 2026-10-30：上一轮发了 v2.6.0 但只改了 app.json，这里还留在 2.5.0，
 # 于是日志/「歌伊状态」全都是 v2.5.0，和 GitHub 上的 tag 对不上。
 # 现在启动时会主动比对两个版本号，不一致就打 warning（见 version_mismatch）。
-PLUGIN_VERSION = '2.10.1'
+PLUGIN_VERSION = '2.17.3'
 
 # 主动搭话的“无事可说不回复”标记（模型只需输出这一行即表示忽略）
 SKIP_ACTIVE = '【歌伊忽略】'
@@ -85,17 +85,52 @@ def version_mismatch() -> str:
 
 DEFAULT_CONFIG = {
     'api_key': '',
-    'api_endpoint': 'https://api.example.invalid/v1/chat/completions',
-    'api_protocol': 'openai',
+    'api_endpoint': 'http://localhost:8787/v1',
+    'api_protocol': 'anthropic',
     # 厂商专有请求参数，会原样合并进请求体；默认留空只发标准字段。
     # 例：用 DeepSeek 官方时关闭思考模式 {'thinking': {'type': 'disabled'}}
     # ——思考模式先输出思维链、挤占 max_tokens，且此时 temperature 不生效。
     'extra_body': {},
-    # providers 非空时按 priority 路由；凭据可配置为 GEYI_KEY_<渠道名大写>。
-    # kinds 可用来区分聊天、记忆提炼、场景识别和关系评审。显式声明当前
-    # 调用类型的渠道优先，其余兼容渠道仍可作为兜底。
+    # ===== 多渠道分层调用（故障转移 + 按类型分流）=====
+    # providers 非空时启用多渠道路由：按 priority 从小到大尝试，便宜的排前面。
+    # 每个渠道 = 一套 (endpoint, api_key, model)；api_key 也可用环境变量
+    # GEYI_KEY_<渠道名大写> 提供，避免明文写在配置里。
+    #
+    # ★ 渠道可选 `kinds` 字段，决定它服务哪些调用类型（2026-09-19 新增）：
+    #     不填        → 服务全部（老配置不用改）
+    #     ["chat"]    → 只服务聊天（被动回复、主动搭话、图片理解…）
+    #     ["memory_curate"] → 只服务记忆提炼
+    #
+    # 为什么要分流：聊天和提炼的成本结构完全相反。
+    #   聊天：输入大、输出小 → 缓存能省（实测官方缓存 100% vs 中转站 55%）
+    #   提炼：输入≈输出，67% 成本在输出 → 缓存打不到痛点
+    # 实测（歌伊 582 次提炼 + 904 次聊天）分流后比纯中转站便宜 4~10%，
+    # 且聊天快 5 倍（1.7s vs 8.6s）。见 _research/final_cost_v2.py。
+    #
+    # 分流配置示例（聊天走官方、提炼走中转站）：
+    #   [
+    #     {"name": "official", "kinds": ["chat"], "priority": 1,
+    #      "endpoint": "https://api.deepseek.com/v1/chat/completions",
+    #      "model": "deepseek-flash", "api_key": "sk-...",
+    #      "extra_body": {"thinking": {"type": "disabled"}}},
+    #     {"name": "relay", "kinds": ["memory_curate"], "priority": 1,
+    #      "endpoint": "https://relay.example.com/v1/chat/completions",
+    #      "model": "deepseek-v4.1-flash", "api_key": "sk-...",
+    #      "extra_body": {"reasoning_effort": "low"}}
+    #   ]
+    # 注意：中转站**关不掉思考**（12 种写法实测全无效），官方可以。
+    #      官方的 temperature 在思考模式下无效，关掉思考才生效。
+    # providers 留空则退回上面的 api_endpoint / api_key / fast_model 单渠道模式。
+    # 前台渠道用 ["chat"]，后台渠道声明 ["memory_curate", "scene", "affection"]。
+    # 两条链分别管理冷却、故障切换和兜底。详细密钥只放在运行配置或环境变量中。
     'providers': [],
+    # 后台渠道名按尝试顺序排列，最后一项为后台兜底。为空时用原有后台优先级和任务首选。
+    'background_provider_order': [],
     'failover': {
+        # 失败几次判定该渠道不可用（防抖动）。
+        # 2026-11-07 从 1 改成 2：原来"一次超时就判死"，而上游偶发 60s 超时很常见
+        # （实测 star 站在晚上会出现 40~70s 的正常响应），一次抖动就把整条线判死 5 分钟，
+        # 多条线同时抖一下 = 「显示全部掉线」。两次才判死，抗抖动能力翻倍。
         'fail_threshold': 2,             # 连续失败几次判定该渠道不可用（防抖动）
         'probe_interval_seconds': 300,   # 后台探测间隔（秒）：5 分钟爬一级
         'probe_success_needed': 1,       # 探测成功几次算恢复并切回
@@ -121,16 +156,26 @@ DEFAULT_CONFIG = {
         'notify_owner': True,            # 所有渠道都挂时私聊通知骰主
         'notify_cooldown_seconds': 600,  # 同类通知节流间隔，防刷屏
         'switch_history_limit': 50,      # 保留多少条切换历史
-        # 所有候选渠道均失败时，本次调用最多尝试的轮数。
+        # 「轮次循环」：一轮走到底（最后一个渠道也挂了）就回到第一个再来一轮。
+        # 骰主 2026-11-01 的口径：「第五个挂了就重回第一个开始连接」。
+        # 2 轮 = 最坏情况每个渠道试两次；只有一个渠道时自动降为 1 轮（内部已重试过）。
         'full_cycles': 2,
-        # 一次调用跨渠道故障转移的总时间预算（秒）。
+        # 一次 chat() 的总时长预算（秒）：超过就不再换渠道兜圈。
+        # 以前没有这条：5 候选 × 2 轮 × 单渠道超时，最坏能到 8 分钟，
+        # 而调度器的看门狗是 300 秒——任务会先被当成「卡死」踢掉。
+        # 2026-11-07 从 60 提到 150：60 秒比**单条渠道自己的超时**还小
+        # （provider.timeout 是 45~60s），第一条超时就把预算吃光，
+        # 后面几条根本没机会试——“故障转移”形同虚设，直接判成全挂。
+        # 150 秒 ≈ 两条线各超一次 + 第三条有机会回；仍在 300 秒看门狗之内。
         'total_timeout_seconds': 150,
-        # 为空时不指定兜底渠道。解除锁定后，探测成功可自动切回高优先级渠道。
-        'last_resort_provider': '',
+        # 轮满了还全挂 → 切到这个渠道。默认锁定，适合人工控制的官方兜底；
+        # 生产链路可设为 false，让后台探测持续重试更高优先级渠道并自动切回。
+        # 空字符串 = 不降级，只发通知。
+        'last_resort_provider': 'official-chat',
         'lock_last_resort': True,
     },
     # 单渠道兼容模式用的模型名：只在 providers 为空时才会被用到。
-    'fast_model': 'example-model',
+    'fast_model': 'gemini-3.8-flash-medium',
     # 记忆提炼专用的模型名。留空则沿用 fast_model。
     'curate_model': '',
     # 记忆提炼固定走哪个渠道（providers[].name）。留空 = 跟聊天用同一条。
@@ -153,9 +198,24 @@ DEFAULT_CONFIG = {
     'ignore_sender_ids': [],
     'private_enabled': False,
     # ===== 私聊主动搭话 =====
-    # 她自己想起你、主动发来一句（读当天的话题线索 / 待演出的事件 / 久未说话）。
-    # 默认关：这是唯一会「不请自来」地发消息的功能，得由骰主显式打开。
+    # 心动（4）和特别的人（5）偶尔主动找人私聊；升段剧情在好感第一次触及门槛 30 分钟后主动发起第一次尝试。
+    # 默认允许、本人可发「关闭主动私聊」退出。总开关默认关，由骰主显式开启。
     'private_active_enabled': False,
+    # 最低阶段：低于它不会被主动找（默认 4 = 心动）
+    'private_active_min_stage': 4,
+    # 同一个人两次主动搭话的最短间隔（小时）：心动约 3 天一次，特别的人约 2 天一次
+    'private_active_interval_hours_stage4': 72,
+    'private_active_interval_hours_stage5': 48,
+    # 升段剧情的主动尝试：目标阶段 >= 这个值才会主动发起（4 = 进心动、进特别的人这两档）
+    'private_active_event_min_target_stage': 4,
+    # 好感第一次触及门槛（升段事件挂起）后多少分钟发起第一次尝试
+    'private_active_event_delay_minutes': 30,
+    # 之后每隔多少小时最多再试一次、最多共几次（两次主动都没回应会熔断，用户回话后恢复）
+    'private_active_event_retry_hours': 24,
+    'private_active_event_max_attempts': 3,
+    # 补触发：门槛调低（或功能上线）后，已经越过门槛却从没触发过升段事件的人，由巡检补挂事件（只挂事件、不替他升段），
+    # 30 分钟计时从补挂那一刻起算。关掉后只有用户下一次互动评分时才会触发。
+    'private_active_event_sweep': True,
     # 安静满这么多小时才考虑主动开口（避免打断正在聊的人）
     'private_active_min_silence_hours': 6.0,
     # 同一个人每天最多主动开口几次
@@ -163,8 +223,33 @@ DEFAULT_CONFIG = {
     # 免打扰时段（小时，含起点不含终点；跨零点写 23→8 这样）
     'private_active_quiet_start': 23,
     'private_active_quiet_end': 8,
+    # 周期性主动私聊（心动及以上）由前台模型按「随机小事 + 记忆素材」发挥；关掉或生成失败/校验不过就退回固定模板
+    'private_active_llm_enabled': True,
+    'private_active_llm_max_chars': 80,
+    'private_active_llm_max_tokens': 3000,
     # 后台巡检间隔（秒）
     'private_active_tick_seconds': 60,
+    # ===== 歌伊生图（imagegen/，docs/IMAGEGEN.md）=====
+    # 总开关；用户指令「歌伊自拍 / 歌伊画图 <画面>」仅赞助者可用：二档每天 5 张、一档每天 3 张，骰主不限
+    'image_gen_enabled': False,
+    'image_gen_group_enabled': True,
+    'image_daily_quota_tier1': 3,
+    'image_daily_quota_tier2': 5,
+    # 歌伊主动配图：挂在周期性主动私聊后面，按概率带一张，不占用户额度，每人每天最多 N 张（默认关）
+    'image_proactive_enabled': False,
+    'image_proactive_chance': 0.35,
+    'image_proactive_daily_per_user': 1,
+    # 内衣款（lingerie/underwear/bra/panties）：默认任何阶段都不画，只到睡裙/泳装一级（角色画风偏幼态，平台风控高危）
+    'image_allow_intimate': False,
+    # 并发与节流：同时最多画几张、排队上限、同一个人两次请求的最短间隔（秒）
+    'image_max_concurrent': 2,
+    'image_max_pending': 6,
+    'image_user_cooldown_seconds': 20,
+    # 画师串（留空 = 画图插件的预设 7「V4.5 通用」）
+    'image_artist': '',
+    # 积分站 token：留空则读 NovelAIPainterV9 的 api_keys.json（与画图插件共用一份）；也可用环境变量 GEYI_NAI_TOKEN
+    'image_nai_api_key': '',
+    'image_nai_keys_file': '',
     # 私聊回合调度：合并短时间连发，再用本地线索决定是否接话。
     'private_companion_mode': 'natural',  # warm / natural / focused
     'private_companion_debounce_seconds': 2.5,
@@ -216,6 +301,12 @@ DEFAULT_CONFIG = {
     'sponsor_ids': [],
     'sponsor_tier1_ids': [],
     'sponsor_tier2_ids': [],
+    # 赞助时限（2026-11-21，按月计）：{QQ: 'YYYY-MM-DD'}，日期是最后一个有效日（含当天）。
+    # 过期不删名单、只是不再享受权益；没有记录的名单成员 = 长期有效。面板「赞助」页与
+    # 「赞助加/赞助续」命令维护它，规则见 runtime/sponsors.py。
+    'sponsor_expiry': {},
+    # 现有赞助者「统一记为 11 月 14 日起一个月」的一次性迁移标记（见 sponsors.migrate_expiry）。
+    'sponsor_expiry_migrated': False,
     'private_daily_quota_sponsor': 0,        # 旧键：两档专用额度都读不到时的回落值
     'private_daily_quota_sponsor_tier1': 100,
     'private_daily_quota_sponsor_tier2': 120,
@@ -237,7 +328,7 @@ DEFAULT_CONFIG = {
     'worldbook_enabled': False,
     'worldbook_max_entries': 3,
     'worldbook_story_max_entries': 6,
-    # ===== 私聊 galgame：好感度 / 关系阶段=====
+    # ===== 私聊 galgame：好感度 / 关系阶段（设计见 docs/GALGAME_PLAN.md）=====
     # 总开关。关着时私聊和以前完全一样；世界书里 min_stage>0 的深层设定也不会放行（主人除外）。
     'galgame_enabled': False,
     # 影子模式：评审照常运行并写入 relationship_log，但**不生效**（只有"每天来"的小奖励会计分）。
@@ -245,7 +336,7 @@ DEFAULT_CONFIG = {
     'galgame_shadow': True,
     # 主人豁免：不评分、不注入关系块，世界书按最高阶段放行。
     'galgame_owner_exempt': True,
-    # 额外豁免名单，另可通过 owner_ids 配置管理员。
+    # 额外豁免名单（role_prompt 里写死的主人 QQ；owner_ids 里的人也自动豁免）
     'galgame_exempt_ids': [],
     # 评审用的模型（留空沿用 fast_model）；它走 kind='affection'，可用 affection_provider 指到便宜渠道
     'galgame_judge_model': '',
@@ -257,6 +348,36 @@ DEFAULT_CONFIG = {
     # （"你真可爱""给你比心"）。全按越界扣，等于每个新用户第一句话就踩雷。
     # 设为 0 = 恢复旧行为（超前一点也扣分）。
     'galgame_mild_gap': 1,
+    # 沉浸篇章（2026-11-21，docs/IMMERSION_MODE.md）：玩家扮演自设角色与歌伊共演。
+    # immersion_enabled 关掉后，设定卡仍保留，但篇章按普通剧情处理（指令回「暂未开放」）。
+    'immersion_enabled': True,
+    # 沉浸篇章里要不要结算真实好感；关掉 = 整轮不评审、不加不扣（尺度仍按真实阶段）。
+    'immersion_affection_enabled': True,
+    # 沉浸篇章里加分按这个系数折算（日上限/递减/标签上限照旧；扣分不折算）。
+    # 0.5 = 同样的互动只给日常的一半，避免靠剧情绕开日常聊天的升阶节奏。
+    'immersion_affection_scale': 0.5,
+    # 篇章小结（2026-11-21）：离开剧情时留一份小结，日常聊天里她还记得这段共同经历
+    # （不并进现实记忆，单独带「剧情里的事」标签注入）。关掉 = 不注入也不再后台生成，已存的小结保留。
+    'story_recap_enabled': True,
+    # 日常聊天里注入「演过的故事」的字数上限（最多两段，不挤占原有记忆预算之外的 prompt 太多）
+    'story_recap_inject_chars': 700,
+    # 后台生成小结的输出上限（思考型渠道会把预算花在思考链上，别设太小）
+    'story_recap_max_tokens': 2400,
+    # 旁白（2026-11-21，docs/NARRATOR.md）：沉浸篇章里的 GM。用与歌伊本体同一组前台模型（kind='narrator'）。
+    'narrator_enabled': True,
+    # 每人每天最多几次成功的旁白（0 = 不限；骰主不受限；失败不计次）
+    'narrator_daily_limit': 20,
+    # 旁白正文字数上限（模型多写了会在句号处截断，超过 1.6 倍直接判不合格重试）
+    'narrator_max_chars': 180,
+    # 旁白/摘要单次输出上限（思考型渠道会把预算花在思考链上，别设太小）
+    'narrator_max_tokens': 1800,
+    # 旁白每次检索多少条世界书（对旁白全开阶段门，超出玩家阶段的标「未解锁」）
+    'narrator_lore_entries': 10,
+    # 旁白看最近几句对话；剧情摘要的字数上限
+    'narrator_recent_turns': 8,
+    'narrator_summary_chars': 700,
+    # 想把旁白单独钉在某条渠道时填渠道名；空 = 跟随聊天渠道组（前台，与歌伊本体一致）
+    'narrator_provider': '',
     # 短于这么多字（去标点后）的消息不送评审（"嗯""哦"）
     # ⚠ 2026-11-08：这一行以前被并进了上一行注释里，键**实际上不在 DEFAULT_CONFIG**，
     #   于是面板里既看不到也改不了（读取处靠 .get(...,4) 兜着，所以行为一直是对的）。
@@ -264,18 +385,26 @@ DEFAULT_CONFIG = {
     # 低于该阶段时，群聊印象/事实不会带进私聊（互通记忆开着也一样）
     'galgame_cross_memory_min_stage': 2,
     # 难度旋钮（长度必须是 6，对应阶段 0~5；写错会自动回退默认值）：
-    'galgame_thresholds': [0, 15, 50, 110, 190, 280],   # 进入各阶段所需分数
+    'galgame_thresholds': [0, 15, 50, 110, 170, 280],   # 进入各阶段所需分数
+    # 2026-11-17：有效日门槛 3/7/14/21 → 2/5/10/15。原值下从"朋友"爬到"亲近"
+    # 要连续 14 天，实测绝大多数人一周说两句，永远停在阶段 2。
     'galgame_min_days': [0, 1, 2, 5, 10, 15],           # 进入各阶段所需的"有效日"
     'galgame_daily_cap': [14, 14, 14, 12, 11, 10],      # 各阶段每日最多加几分
     # 同一个标签（care/share/humor/…）每天最多记几次分。
     # 2026-11-06 从 1 改成 2：以前同一标签当天第二次起要减掉「已记过几次」，
     # 结果是「第一次 +1、之后全 0」，实测大多数人一天只能加 3~5 点，升一档要一周。
     # 现在改成每天两次、各自独立计分（第二次不折损），第三次起归零。
+    # 2026-11-17：2 → 3。原值下同标签每天只有前两次算分，实测 125 次评审里
+    # 真加分仅 39 次（31%），大量互动被同一标签限流吃掉。
+    # 默认前 4 次走常规计分，第 5、6 次仅在评审给 +2 或 +3 时按半倍率计分。
     'galgame_tag_daily_limit': 4,
     # 边际递减：当天已经记过这么多**次**有效互动后，后续每句的加分乘以 galgame_diminish_factor。
     # 2026-11-11：评审 70% 给 +2、日上限 12 → 6 条普通对话就顶满（群友反馈"几句话就满"）。
     # 前 3 次足额、之后打对折 → 大约 9~10 条才满，当天总上限不变。
     # 设为 0 关闭该机制（恢复旧行为）。presence 不计入、也不打折。
+    # 2026-11-17：3 → 5、0.5 → 0.7。配合 tag 上限放宽，让"聊很多"能换来更多分，
+    # 同时日上限不变，不至于一天刷满。
+    # 2026-11-17（二次）：5 → 6、0.7 → 0.75。再放一档，让长聊的边际收益别掉得太快。
     'galgame_diminish_after': 6,
     'galgame_diminish_factor': 0.75,
     # 关系事件（告白/约定）完成时给的额外分。事件是这条线唯一的"里程碑时刻"，
@@ -287,6 +416,11 @@ DEFAULT_CONFIG = {
     'memory_enabled': True,
     # 共同经历与约定：只从启用后有完整来源的对话积累，复用现有后台提炼。
     'memory_episodes_enabled': True,
+    # 约定提议（status=proposed）超过这么多天仍未确认就自动过期（标成已取消，列表里单独归类）。0 = 不过期。
+    # 2026-11-21 线上 42 条约定里 38 条永远停在 proposed，没有任何生命周期。
+    'memory_proposal_expire_days': 14,
+    # 群聊里同一个人的「单方回忆(user_report)」类经历，这么多秒内最多记一条（防"投喂歌伊××"刷屏）。0 = 不限。
+    'memory_group_report_window_seconds': 1800,
     # 注意：`auto_memory_enabled` 已经废除了——它从 v2.5 起就没有任何代码读，
     # 用户设 true 以为开了自动记忆，实际生效的一直是 memory_curator_enabled。
     # load_config 会把只写了旧键的老配置迁移成 memory_curator_enabled（见 _migrate_legacy_keys）。
@@ -347,7 +481,7 @@ DEFAULT_CONFIG = {
     'scene_tick_seconds': 60,           # 后台巡检间隔
     'scene_max_tokens': 3200,           # 抽取输出上限：思考链会吃掉上千 token（400/1200 都实测截断）
     'scene_retry_seconds': 600,         # 失败退避
-    'scene_provider': '',               # 指定渠道（空 = 跟随聊天渠道）
+    'scene_provider': '',               # 后台场景首选（空 = 按后台顺序）
     'time_awareness_enabled': True,
     # 记忆提炼里代表「她自己」的署名（也是「AI 说了什么」的行首标签）
     'assistant_name': '歌伊',
@@ -437,6 +571,11 @@ DEFAULT_CONFIG = {
     # 回复里 6.2% 命中，且成串连发）。开着只削头衔，不删任何设定：
     # 修女／教会／祈祷／礼拜堂照旧说，见 presentation/renderer.sanitize_religion。
     'religion_guard_enabled': True,
+    # 思考泄露守卫（2026-11-22）：模型偶发把「字数/不当客服/回一句…即可」这类规则复述当成回复发出来。
+    # 开着：识别后先重问一次（leak_retry_enabled），重问也漏就取最后一段台词，取不出来才整条不发；
+    # 见 presentation/renderer.detect_meta_leak、runtime/app._retry_if_meta_leak。
+    'meta_leak_guard_enabled': True,
+    'leak_retry_enabled': True,
     'incomplete_hold_seconds': 8,
     'incomplete_tails': [],
     # 私聊使用 SQLite 连续历史；群聊使用下面的实时旁观窗口
@@ -798,7 +937,9 @@ def _migrate_legacy_keys(loaded: dict, merged: dict) -> dict:
     # 本意是「开启自动记忆」，所以按它的值补 memory_curator_enabled。
     if 'auto_memory_enabled' in loaded and 'memory_curator_enabled' not in loaded:
         merged['memory_curator_enabled'] = bool(loaded['auto_memory_enabled'])
-    return merged
+    # 赞助时限上线前的名单：统一记为 2026-11-14 起一个月（只做一次，见 sponsors.migrate_expiry）。
+    from .runtime import sponsors
+    return sponsors.migrate_expiry(loaded, merged)
 
 
 # One writer order for disk, panel revisions and shared runtime configuration.
