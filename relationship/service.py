@@ -657,10 +657,9 @@ class RelationshipService:
             if judge is not None:
                 verdict = judge(rel, recent_lines, user_text, reply_text, pending_for_judge)
             elif immersion:
-                verdict = self._judge(rel, recent_lines, user_text, reply_text, pending_for_judge,
-                                      immersion=True)
+                verdict = self._judge(rel, recent_lines, user_text, reply_text, pending_for_judge, True, session_key)
             else:
-                verdict = self._judge(rel, recent_lines, user_text, reply_text, pending_for_judge)
+                verdict = self._judge(rel, recent_lines, user_text, reply_text, pending_for_judge, False, session_key)
 
         with self._lock_for(uid), self.store.transaction():
             if generation != self.store.forget_generation('relationship', uid):
@@ -809,7 +808,7 @@ class RelationshipService:
                 'affection': rel.affection, 'shadow': shadow}
 
     def _judge(self, rel: Relation, recent_lines: list[str], user_text: str,
-               reply_text: str, pending: str, immersion: bool = False):
+               reply_text: str, pending: str, immersion: bool = False, session_key: str = ''):
         if self.gateway is None:
             return None
         messages = build_judge_messages(rel.stage, allowed_advance(rel.stage), recent_lines,
@@ -822,7 +821,7 @@ class RelationshipService:
             max_tokens=int(self.config.get('galgame_judge_max_tokens', 1024)),
         )
         try:
-            result = self.gateway.chat(req, kind='affection', session_key='')
+            result = self.gateway.chat(req, kind='affection', session_key=session_key)
         except Exception:  # noqa: BLE001
             logger.exception('评审调用抛异常')
             return None

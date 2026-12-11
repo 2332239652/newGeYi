@@ -1,5 +1,5 @@
 # -*- encoding: utf-8 -*-
-"""测试用立绘夹具：开源仓库不附带角色立绘（data/portraits/ 只有说明文件），缺立绘时生成三张噪声 JPEG 顶上。
+"""测试用立绘夹具：开源仓库只有立绘说明文件。缺立绘时为每款生成噪声 JPEG。
 
 用法：测试模块在 import 完 `newGeYi.imagegen.portraits` 之后 `import newGeYi.tests._portrait_fixture`（import 即生效，幂等）。
 有真立绘时（线上仓库）什么都不做。

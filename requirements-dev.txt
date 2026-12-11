@@ -1,0 +1,3 @@
+# 开发期工具（插件运行时不需要）。安装：python -m pip install --user -r requirements-dev.txt
+# tools/check.py 的 ratchet 步骤用 ruff；没装时会跳过 ruff 部分并提示，其余检查照常运行。
+ruff>=0.17,<0.18

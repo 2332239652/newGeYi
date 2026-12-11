@@ -95,11 +95,21 @@ class FakePrivateGate:
     def hit_trigger(self, text):
         return False
 
-    def allow(self, msg):
+    def allow(self, msg, *, check_trigger=True, cost10=None):
         return self.allowed, self.why
 
-    def commit(self, session_key):
+    def commit(self, session_key, cost10=None):
         self.commits += 1
+
+    def run_gated(self, msg, submit):
+        """等价语义：检查→入队→记账。检查不过直接返回；入了队才记账。"""
+        allowed, why = self.allow(msg)
+        if not allowed:
+            return False, why
+        queued = bool(submit())
+        if queued:
+            self.commit(msg.session.as_text())
+        return True, '' if queued else 'queue'
 
 
 class FakeRuntime:

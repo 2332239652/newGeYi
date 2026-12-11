@@ -419,7 +419,7 @@ class Panel:
             if getattr(session, 'session_type', '') == 'private':
                 gate = getattr(self.runtime, 'private_gate', None)
                 if gate is not None:
-                    info['private_used_today'] = gate.used_today(key)
+                    info['private_used_today'] = gate.used_today10(key) / 10  # 探索 1.2/条
                     # 拥挤期单人上限会被收紧、赞助者上限另算，所以显示**当前生效的**那个
                     uid = str(key).rsplit(':', 1)[-1]
                     info['private_quota'] = int(gate._effective_user_quota(uid) or 0)

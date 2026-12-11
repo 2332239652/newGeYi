@@ -28,17 +28,18 @@ from ..context.live_context import LiveContextStore
 from ..context.group_profile import GroupProfile
 from ..context.images import ImageContext
 from ..context.prompt_builder import PromptBuilder
+from ..context.prompt_observability import build_request, turn_observations
 from ..context.scene import SceneKeeper
 from ..memory.story_recap import StoryRecapKeeper
 from .image_service import ImageService
 from .narrator import NarratorService
 from ..memory.curator import MemoryCurator
 from ..memory.repository import MemoryRepository
-from ..memory.spaces import current_space, ensure_space, snapshot_space
-from ..memory.worldbook import WorldbookService, is_story_mode
-from ..models import IncomingMessage, ModelRequest, SessionKey
+from ..memory.spaces import current_space, snapshot_space
+from ..memory.worldbook import WorldbookService
+from ..models import IncomingMessage, SessionKey
 from ..presentation.renderer import Renderer, detect_meta_leak, is_silent_reply, op_codes_to_plain
-from ..providers.llm_gateway import RoutingLLMGateway
+from ..providers.llm_gateway import RoutingLLMGateway, new_request_id
 from ..relationship.service import RelationshipService
 from ..relationship.stages import DAILY_TOPIC_HEADING
 from ..relationship.stages import audit_overstep
@@ -50,6 +51,7 @@ from ..routing.permissions import Permissions
 from ..storage.database import SQLiteStore
 from ..voice.manager import VoiceManager
 from .rest import RestGuard
+from . import story_switch
 from .private_gate import PrivateGate
 from .private_turns import PrivateTurnCoordinator, strip_current_turn
 from .scheduler import SessionScheduler
@@ -158,6 +160,7 @@ class Runtime:
         self.rest = RestGuard(self.store, self.config)
         # 私聊闸门：触发词 / 防连发 / 每日限额（并发保护，见 runtime/private_gate.py）
         self.private_gate = PrivateGate(self.store, self.config)
+        self.private_gate.exploration_lookup = story_switch.exploration_reader(self.store)
         # 作息：睡前提醒 + 睡着时缄默（见 runtime/sleep.py）
         self.sleep = SleepWindow(self.store, self.config)
         self.prompt_builder = PromptBuilder(
@@ -202,10 +205,8 @@ class Runtime:
         self._bot_ids_checked_at = 0.0
 
     # ==================== 配置热更新 ====================
-    # 约定：**self.config 这个字典对象的 identity 永不改变**。
-    # 以前每个开关命令都 `self.r.config = load_config()`，换的只是这一个属性，
-    # 而 attention / permissions / curator 等组件怀里抱的还是启动时那份字典
-    # —— 于是命令回「✅」、行为却不变（第二次开关尤其明显）。见交接文档 §28。
+    # 约定：**self.config 这个字典对象的 identity 永不改变**——直接 `r.config = load_config()`
+    # 换的只是属性，attention/permissions 等组件抱的还是启动时那份，命令回「✅」而行为不变。
     _CFG_HOLDERS = ('prompt_builder', 'renderer', 'curator', 'images',
                     'attention', 'permissions', 'group_profile', 'rest', 'memory', 'relationship')
 
@@ -530,28 +531,29 @@ class Runtime:
             return
         msg = messages[-1]
         session_key = msg.session.as_text()
+        if len(messages) > 1:
+            msg = replace(msg, received_at=min(item.received_at for item in messages))
         if not self.config.get('private_enabled', False) or self.is_resting(session_key):
             return
         gate = self.private_gate
         batch_text = '\\n'.join(str(item.text or '') for item in messages)
         gate_msg = replace(msg, text=batch_text,
                            mentioned_bot=any(item.mentioned_bot for item in messages))
-        allowed, why = gate.allow(gate_msg)
-        if not allowed:
-            if why.startswith('quota'):
-                logger.info('私聊额度用尽（%s），本条不回 | %s', why, session_key[-16:])
-                hint = self.router._quota_hint(msg, why)
-                if hint:
-                    self.reply(msg, hint)
-            else:
-                logger.info('私聊陪聊回合被闸门拦截（%s）| %s', why, session_key[-16:])
+        # 权重在这里冻结（剧情探索 1.2 条 / 日常 1 条），检查、入队、记账共用这一份。
+        queued, why = gate.run_gated(
+            gate_msg, lambda: self.scheduler.submit(msg, kind='passive'))
+        if queued:
             return
-        if len(messages) > 1:
-            msg = replace(msg, received_at=min(item.received_at for item in messages))
-        if not self.scheduler.submit(msg, kind='passive'):
+        if why == 'queue':
             logger.warning('私聊陪聊回合未能进入队列 | %s', session_key[-16:])
             return
-        gate.commit(session_key)
+        if why.startswith('quota'):
+            logger.info('私聊额度用尽（%s），本条不回 | %s', why, session_key[-16:])
+            hint = self.router._quota_hint(msg, why)
+            if hint:
+                self.reply(msg, hint)
+            return
+        logger.info('私聊陪聊回合被闸门拦截（%s）| %s', why, session_key[-16:])
 
     # ==================== 作息（休眠）====================
     def send_sleep_notice(self, msg: IncomingMessage) -> None:
@@ -750,12 +752,10 @@ class Runtime:
             logger.exception('handle_message failed')
 
     def _freeze_message_space(self, msg: IncomingMessage) -> IncomingMessage:
-        session_key = msg.session.as_text()
-        with self.store.transaction():
-            # 只读本会话自己的开关：绝不能把发言者个人（或别的会话）的剧情模式带进当前会话
-            ensure_space(self.store, session_key, is_story_mode(self.store, session_key, ''))
-            state = snapshot_space(self.store, session_key)
-        return replace(msg, memory_space_id=state['space_id'], space_generation=state['generation'])
+        # 只读本会话自己的开关：绝不能把发言者个人（或别的会话）的剧情模式带进当前会话
+        state = story_switch.freeze(self.store, msg.session.as_text())
+        return replace(msg, memory_space_id=state['space_id'], space_generation=state['generation'],
+                       story_mode_enabled=state['story_mode_enabled'])
 
     def _message_space_current(self, msg: IncomingMessage) -> bool:
         # 旧测试/插件构造的消息没有冻结字段，按当前空间兼容处理。
@@ -871,21 +871,17 @@ class Runtime:
         """
         if not self._message_space_current(msg):
             return None, '', False
+        observe: dict = {}
         try:
             messages = self.prompt_builder.build(
-                msg, is_active=(kind == 'active'), active_level=level)
+                msg, is_active=(kind == 'active'), active_level=level, observe=observe)
         except Exception:  # noqa: BLE001 - 拼上下文失败只该丢这一条，不该让会话队列陪葬
             logger.exception('拼 prompt 失败（kind=%s, level=%s）| %s',
                              kind, level, msg.session.as_text()[-16:])
             return None, '', False
         # 兜底值要和 config.DEFAULT_CONFIG 保持一致：写小了会在配置缺键时
         # 悄悄退回小额度，而空回复的锅会记到模型头上（实测踩过）。
-        req = ModelRequest(
-            messages=messages,
-            model=cfg.get('fast_model', 'gemini-3.8-flash-medium'),
-            temperature=float(cfg.get('fast_temperature', 0.7)),
-            max_tokens=int(cfg.get('fast_max_tokens', 8192)),
-        )
+        req = build_request(observe, messages, msg, kind, level, cfg, new_request_id())
         # 网关本身吞掉了网络异常，但「拼请求体」等步骤在 try 外面，以前一抛就直接
         # 冒到 _drain 的 except 里，整条栈又进不了日志 —— 线上就是「没有 api_calls、
         # 没有回复、也没有任何报错」。这里兜住并留痕。
@@ -1150,10 +1146,8 @@ class Runtime:
                                result.error_code, msg.session.as_text()[-16:], kind)
                 return
             if not (text or '').strip():
-                # 空内容要显式记一笔。以前这里走的是「render 返回 None → 静默 return」，
-                # 没日志没回复，排查时看起来就像「她根本没反应」。
-                # 实测（2026-09 relay + dsv4.1-flash）：思考模式关不掉，思维链会吃光
-                # max_tokens，**11 次调用有 6 次返回空 content**——额度给小了尤其严重。
+                # 空内容要显式记一笔：以前走「render 返回 None → 静默 return」，排查时像「她没反应」。
+                # 实测思考模式关不掉时思维链会吃光 max_tokens，11 次调用有 6 次返回空 content。
                 logger.warning(
                     '模型返回空内容（思考链吃光 max_tokens=%s？）session=%s kind=%s',
                     cfg.get('fast_max_tokens', 8192), msg.session.as_text()[-16:], kind,
@@ -1213,8 +1207,7 @@ class Runtime:
                             spoken_level, msg.session.as_text()[-16:])
                 return
 
-        plain_reply = op_codes_to_plain(rendered.text, names={msg.sender_id: msg.sender_name})
-        content_to_record = plain_reply
+        plain_reply = content_to_record = op_codes_to_plain(rendered.text, names={msg.sender_id: msg.sender_name})
         # 网关已独立记录每次调用用量；发送失败只阻止已发事实，不抹除生成成本。
         if not self._message_space_current(msg):
             return
@@ -1223,6 +1216,7 @@ class Runtime:
         if not delivery.accepted:
             return
         delivered_at = time.time()
+        assistant_metadata.update(turn_observations(result, rendered.text, text, plain_reply, msg.is_group))
         # 回复真的发出去了，才提交这一轮 prompt 里一次性用掉的关系状态
         # （stage_up_cue / event_turns / 轻度越界提示）。放在这里而不是拼 prompt 时，
         # 是因为重试、空回复、发送失败都不该白吃掉「刚升级」的演出和事件轮次。
@@ -1251,6 +1245,8 @@ class Runtime:
                 self.live_context.append_assistant(
                     session_key, msg.arrival_seq, content_to_record, space_id=msg.memory_space_id,
                 )
+        if not msg.is_group:
+            story_switch.maybe_chapter_reminder(self, msg)
         # 私聊 galgame：回复发出后异步评审（不增加回复延迟，结果影响下一轮）
         if not msg.is_group:
             try:

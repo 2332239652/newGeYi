@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 import copy
-from contextlib import nullcontext
+import dataclasses
 import json
 import logging
 import os
@@ -27,11 +27,19 @@ import re
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 
 import requests
 
 from ..models import ModelRequest, ModelResult
 from ..storage.database import SQLiteStore
+from . import usage_probe
+from .usage_probe import (  # noqa: F401 - 解析逻辑搬去 usage_probe 了，旧导入路径继续可用
+    cached_tokens_from_usage,
+    response_usage,
+    usage_reports_cache,
+    usage_tokens,
+)
 
 logger = logging.getLogger('newGeYi.gateway')
 
@@ -44,9 +52,9 @@ AUTH_STATUS = {401, 403}
 CLIENT_ERROR_STATUS = {400, 404, 405, 409, 413, 414, 415, 422, 431, 501}
 # 后台任务：它们的超时/连接抖动**不计入渠道健康**（提炼是"尽力而为"，不该拖累聊天）。
 # 见 _mark_failure 里的说明与 2026-11-07 的失败率数据（提炼 28% vs 聊天 1~3%）。
-BACKGROUND_KINDS = frozenset({'memory_curate', 'scene', 'affection', 'gate'})
+BACKGROUND_KINDS = frozenset({'memory_curate', 'scene', 'affection', 'gate', 'image_prompt'})
 # 前台：聊天类。旁白（narrator）是沉浸篇章里和歌伊共演的主持人，口径与歌伊一致，走前台，不碰后台组。
-FOREGROUND_KINDS = frozenset({'chat', 'passive', 'active', 'narrator', 'image_prompt'})
+FOREGROUND_KINDS = frozenset({'chat', 'passive', 'active', 'narrator'})
 PROBE_PROMPT = 'hi'
 
 
@@ -55,13 +63,14 @@ def is_provider_fault(error_code: str) -> bool:
 
     - 空回复（思考链吃光 max_tokens）：是**请求/模型输出**问题，不是渠道故障；
     - 4xx 请求错误：这一次的请求有问题，换个渠道问同一件事还是同样的错；
-    - 超时 / 连接 / 429 / 5xx / 401 / 403：渠道问题。
+    - 429 是限流：本次可以换渠道重试，但不记健康失败、不触发全挂；
+    - 超时 / 连接 / 5xx / 401 / 403：渠道问题。
     `chat()` 只有在最后一轮失败**是渠道问题**时才升级到兜底渠道并锁定。
     """
     code = str(error_code or '')
     if not code:
         return True
-    if code in ('empty_content', 'budget_exhausted', 'superseded'):
+    if code in ('empty_content', 'budget_exhausted', 'superseded', 'http_429'):
         return False
     if code in ('no_api_key', 'no_provider'):
         return True
@@ -74,117 +83,15 @@ def is_provider_fault(error_code: str) -> bool:
     return True
 
 
-# 各家 usage 里「命中前缀缓存的输入 token」可能出现的位置，按优先级排列。
-# 为什么列这么长：缓存命中率是「省钱改造」唯一的尺子，而厂商连同中转站字段名完全不统一，
-# 漏一个就永远是 0% —— 而 0% 既可能是"没命中"，也可能只是"没读到"，两者该做的是相反的事。
-_CACHE_TOKEN_PATHS = (
-    ('prompt_tokens_details', 'cached_tokens'),      # OpenAI / 智谱 / 多数中转
-    ('input_tokens_details', 'cached_tokens'),       # 新版 OpenAI Responses
-    ('cached_tokens',),                              # 部分中转拍平
-    ('cached_input_tokens',),                        # 另一批中转的写法
-    ('prompt_cache_hit_tokens',),                    # DeepSeek 官方
-    ('cache_read_input_tokens',),                    # Anthropic（读缓存）
-    ('cachedContentTokenCount',),                    # Gemini 原生（驼峰）
-    ('cached_content_token_count',),                 # Gemini 原生（下划线）
-    ('usageMetadata', 'cachedContentTokenCount'),    # Gemini 原生整块透传
-    ('usageMetadata', 'cached_content_token_count'),
-)
+def _stamped(result: ModelResult, request_id: str) -> ModelResult:
+    """把请求 ID 盖到结果上（结果必须能够回指那一次 api_calls 记录）。
 
-
-def _int_at(usage: dict, path: tuple) -> int:
-    """按路径取一个整数；缺失或类型不对都当 0（usage 是厂商自由发挥的重灾区）。"""
-    node = usage
-    for part in path:
-        node = node.get(part) if isinstance(node, dict) else None
-    try:
-        return int(node) if node is not None else 0
-    except (TypeError, ValueError):
-        return 0
-
-
-def _has_at(usage: dict, path: tuple) -> bool:
-    """这条路径是否**存在字段**（值是 0 也算存在，和"没这个字段"是两件事）。"""
-    node = usage
-    for part in path:
-        if not isinstance(node, dict) or part not in node:
-            return False
-        node = node.get(part)
-    return node is not None
-
-
-def cached_tokens_from_usage(usage: dict) -> int:
-    """从各家 response.usage 里挖出「命中前缀缓存的输入 token 数」。
-
-    支持 OpenAI/智谱的 details、DeepSeek 的 prompt_cache_hit_tokens、Anthropic 的
-    cache_read_input_tokens，以及 Gemini 原生的 cachedContentTokenCount（见路径表）。
-    拿不到就当 0。这个数字**只用来算缓存命中率与观测**，不参与任何业务判断。
+    用 `dataclasses.replace` 而不是自己复制字段：ModelResult 是 frozen，新增字段时
+    这里不用跟着改（以前手抄字段清单漏过一次 latency）。
     """
-    if not isinstance(usage, dict):
-        return 0
-    for path in _CACHE_TOKEN_PATHS:
-        value = _int_at(usage, path)
-        if value > 0:
-            return value
-    return 0
-
-
-def usage_reports_cache(usage: dict) -> bool:
-    """这份 usage 里是否**出现**了缓存字段（哪怕是显式的 0）。
-
-    用来把「真的没命中」和「渠道压根没透传」分开：界面上两者都是 0，
-    但前者该去调提示词/前缀，后者该去换渠道——不做这个区分，
-    「缓存命中 0%」就永远是一句没有信息量的话。
-    """
-    if not isinstance(usage, dict):
-        return False
-    return any(_has_at(usage, path) for path in _CACHE_TOKEN_PATHS)
-
-
-def response_usage(data: dict) -> dict:
-    """从响应体取 usage：优先 `usage`，退回 Gemini 原生的 `usageMetadata`。"""
-    if not isinstance(data, dict):
-        return {}
-    usage = data.get('usage')
-    if isinstance(usage, dict) and usage:
-        return usage
-    meta = data.get('usageMetadata')
-    if isinstance(meta, dict):
-        return meta
-    return usage if isinstance(usage, dict) else {}
-
-
-def usage_tokens(usage: dict, protocol: str = 'openai') -> tuple[int, int, int]:
-    """把各家 usage 归一成（**总输入** token, 输出 token, 命中缓存 token）。
-
-    归一的关键是「总输入」：命中率的分子是 cached，分母必须是**含缓存的全部输入**，
-    否则这个百分比会撒谎。三套口径线上都真的出现过：
-
-    - Anthropic：`input_tokens` **不含** `cache_read_input_tokens` /
-      `cache_creation_input_tokens`。命中时会出现「输入 43、缓存 5376」这种
-      12500% 的荒谬比例（历史库里有 2 行）。
-    - OpenAI 兼容：`prompt_tokens` 通常**已含**缓存（子集），直接当总量。
-    - 个别中转（实测某个 gemini 反代）：把两者报成**互斥**，`prompt_tokens` 只给未命中的
-      部分，于是 cached > prompt（历史库里有 4 行），既少算 token 又会算出 >100%。
-      判据就是 `cached > prompt`：只有互斥口径才可能这样。
-    """
-    usage = usage if isinstance(usage, dict) else {}
-    cached = cached_tokens_from_usage(usage)
-    if str(protocol or '').strip().lower() == 'anthropic':
-        prompt = _int_at(usage, ('input_tokens',))
-        cache_write = _int_at(usage, ('cache_creation_input_tokens',))
-        output = _int_at(usage, ('output_tokens',))
-        total = prompt + cached + cache_write
-    else:
-        prompt = (_int_at(usage, ('prompt_tokens',))
-                  or _int_at(usage, ('input_tokens',))
-                  or _int_at(usage, ('promptTokenCount',)))
-        output = (_int_at(usage, ('completion_tokens',))
-                  or _int_at(usage, ('output_tokens',))
-                  or _int_at(usage, ('candidatesTokenCount',)))
-        total = prompt + cached if cached > prompt else prompt
-    if total < cached:      # 兜底：命中数不可能超过总输入
-        total = cached
-    return total, output, cached
+    if not request_id or result.request_id:
+        return result
+    return dataclasses.replace(result, request_id=request_id)
 
 
 # 仅单渠道兼容模式使用：opencode 网关要求 x-opencode-session 路由头
@@ -524,7 +431,7 @@ class LLMGateway:
         strict_kinds = bool(self.config.get('_gateway_strict_route_kinds'))
 
         def eligible(provider):
-            if not kind:
+            if not kind or (strict_kinds and kind == 'image_prompt'):
                 return True
             if strict_kinds:
                 return provider.kinds is None or kind in provider.kinds
@@ -850,6 +757,7 @@ class LLMGateway:
             cycles = 1
         empty_retry_used = False
         health_exempt_seen = False
+        rate_limited = set()
         for cycle in range(cycles):
             for provider, state in candidates:
                 with self._lock:
@@ -859,9 +767,10 @@ class LLMGateway:
                     last_error = 'budget_exhausted'
                     last_message = '模型调用总预算耗尽'
                     break
-                # 第二轮跳过「key 无效」这类不会自己好的渠道：重试一次只是白等。
+                # 第二轮跳过 key 错误及本次已限流的渠道：重试一次只是白等。
                 # 超时 / 5xx / 空回复仍然照骰主的意思再撞一次（可能是瞬时抖动）。
-                if cycle and state.last_error in ('http_401', 'http_403', 'no_api_key'):
+                if cycle and (state.last_error in ('http_401', 'http_403', 'no_api_key')
+                              or provider.name in rate_limited):
                     continue
                 result = self._call_provider(provider, state, req, kind, session_key,
                                              deadline=deadline, token=token)
@@ -874,13 +783,16 @@ class LLMGateway:
                 last_message = result.error_message or last_message
                 health_exempt_seen |= self._health_exempt(kind, last_error)
                 if not is_provider_fault(last_error):
-                    # 空回复（思考链吃光预算）**不是渠道故障**，换一个模型再试一次还有救；
-                    # 4xx 是这一次请求本身有问题，换渠道问同一件事还是同样的错，立刻收手。
-                    # 两种情况都**不判渠道死、不升级兜底、不给骰主发「全挂」**。
+                    # 空回复和限流可以通过换渠道重试；客户端错误换渠道仍会失败，立即收手。
                     if last_error == 'empty_content' and not empty_retry_used:
                         empty_retry_used = True
                         logger.warning('空回复（非渠道故障），换下一个渠道再试一次：%s',
                                        provider.name)
+                        continue
+                    if last_error == 'http_429':
+                        logger.warning('渠道 %s 被限流（HTTP 429），尝试下一个渠道，不计入熔断',
+                                       provider.name)
+                        rate_limited.add(provider.name)
                         continue
                     logger.warning('请求级错误 %s，停止故障转移（不判渠道失败）：%s',
                                    last_error, provider.name)
@@ -1116,10 +1028,10 @@ class LLMGateway:
             retries = max(0, int(self.config.get('max_retries', 1)))
         budget_result = lambda: ModelResult(
             ok=False, model=provider.model, error_code='budget_exhausted',
-            error_message='模型调用总预算耗尽',
-            latency_ms=int((time.monotonic() - start) * 1000))
+            error_message='模型调用总预算耗尽', latency_ms=int((time.monotonic() - start) * 1000))
 
         def finish(result):
+            result = _stamped(result, req.request_id)
             # 期满路径跳过同步 SQLite 指标：busy_timeout 会让过期调用额外等 20 秒。
             # 用有界既存日志记录；迟到 worker 也不补写，以免新增无界记录线程。
             if result.error_code == 'budget_exhausted':
@@ -1130,7 +1042,7 @@ class LLMGateway:
                 if not self._operation_valid_locked(token):
                     return ModelResult(ok=False, model=provider.model,
                                        error_code='superseded', latency_ms=result.latency_ms)
-                self._record(session_key, kind, result)
+                self._record(session_key, kind, result, provider, req)
                 if result.ok:
                     self._mark_success(provider, state)
                 else:
@@ -1154,7 +1066,8 @@ class LLMGateway:
 
         def run():
             try:
-                output.append(self._request_provider(provider, url, body, retries, deadline, start))
+                output.append(self._request_provider(provider, url, body, retries, deadline, start,
+                                                     req.request_id))
             except Exception as exc:  # 网关线程异常也交给等待者分类
                 output.append(ModelResult(ok=False, model=provider.model,
                                           error_code=type(exc).__name__, error_message=str(exc)))
@@ -1188,7 +1101,7 @@ class LLMGateway:
         return finish(output[0])
 
     def _request_provider(self, provider: Provider, url: str, body: dict, retries: int,
-                          deadline: float, start: float) -> ModelResult:
+                          deadline: float, start: float, request_id: str = '') -> ModelResult:
         """纯 I/O。timeout 限制 connect/read 间隔，Event 等待限制调用者总等待。"""
         last_error = 'unknown'
         session = self._get_session()
@@ -1221,7 +1134,11 @@ class LLMGateway:
                         input_tokens=ins, output_tokens=outs, cached_tokens=cached,
                         cache_reported=usage_reports_cache(response_usage(data)),
                         latency_ms=int((time.monotonic() - start) * 1000),
-                        error_code='' if ok else 'empty_content', error_message=message)
+                        error_code='' if ok else 'empty_content', error_message=message,
+                        request_id=request_id,
+                        # 采集层观测：这次是哪个渠道/协议报的、报了什么、缓存字段走哪条路径。
+                        # 只用于落库，不参与任何判断（值本身可能是渠道乱报的）。
+                        usage_obs=usage_probe.describe(provider, provider.protocol, data))
                 last_error = f'http_{resp.status_code}'
                 if resp.status_code not in RETRYABLE_STATUS or attempt >= retries:
                     break
@@ -1467,9 +1384,8 @@ class LLMGateway:
 
     def _mark_failure(self, provider: Provider, state: ProviderState, error_code: str,
                       kind: str = '') -> None:
-        # 只有**渠道自己的问题**才算失败：空回复是模型输出问题（思考模式耗尽 max_tokens），
-        # 4xx 是这次请求本身有问题。以前这两类都被记成渠道故障 → 两轮之后切兜底 + 锁定 +
-        # 给骰主发「渠道全挂」，一个坏请求就能造成这个后果（2026-11-03 审查发现）。
+        # 只有**渠道自己的问题**才算失败：空回复是模型输出问题，429 是限流；
+        # 其它 4xx 是这次请求本身有问题。它们都不应被记成渠道故障，否则两轮后会切兜底 + 锁定。
         if not is_provider_fault(error_code):
             logger.warning('请求级错误（%s）不计入渠道健康：%s', error_code, provider.name)
             return
@@ -1632,7 +1548,7 @@ class LLMGateway:
         logger.info('渠道探测已启动：每 %s 秒一轮，单次超时 %s 秒，失败重试 %s 次，'
                     '刚成功过 %s 秒内的抖动不计故障',
                     int(cfg.get('probe_interval_seconds', 900) or 900),
-                    cfg.get('probe_timeout_seconds', 10),
+                    cfg.get('probe_timeout_seconds', 20),
                     int(cfg.get('probe_retry', 1) or 0),
                     int(cfg.get('failure_grace_seconds', 90) or 0))
 
@@ -1816,14 +1732,22 @@ class LLMGateway:
         2026-11-12 增加两条容忍（中转/反代夜里抖动很常见）：
         - **429 算活着**：被限流说明渠道是通的，只是忙；真要判死交给真实调用去累计；
         - **连接类抖动重试一次**：单次 reset / 超时不再直接判「未恢复」。
+
+        2026-11-24：`max_tokens` 不再写死 1。带思考预算的渠道会拒绝极小的输出上限
+        （star 站对 gemini-3.8-flash 直接 400「max_tokens 太小」），探测因此永远
+        判「未恢复」，渠道被判死后无法自动回来。默认 1024，可由 probe_max_tokens 覆盖。
         """
+        cfg = self._failover_cfg
+        try:
+            probe_tokens = max(16, int(cfg.get('probe_max_tokens', 1024) or 1024))
+        except (TypeError, ValueError):
+            probe_tokens = 1024
         url, body = self._build_request_body(provider, ModelRequest(
             model=provider.model,
             messages=[{'role': 'user', 'content': PROBE_PROMPT}],
-            max_tokens=1,
+            max_tokens=probe_tokens,
         ))
-        cfg = self._failover_cfg
-        timeout = float(cfg.get('probe_timeout_seconds', 10) or 10)
+        timeout = float(cfg.get('probe_timeout_seconds', 20) or 20)
         try:
             ok_statuses = {int(x) for x in (cfg.get('probe_ok_statuses') or (200, 429))}
         except (TypeError, ValueError):
@@ -1969,8 +1893,22 @@ class LLMGateway:
             self._persist_locked()
 
     # ==================== 指标 ====================
-    def _record(self, session_key: str, kind: str, result: ModelResult) -> None:
+    def _record(self, session_key: str, kind: str, result: ModelResult,
+                provider: Provider | None = None, req: ModelRequest | None = None) -> None:
+        """写一次调用指标。
+
+        观测字段（实际渠道、协议、request_id、缓存四态、命中字段路径、observations）
+        与 token 账在同一条 INSERT 里落库——`SQLiteStore` 是自动提交，分两步写会在中间
+        断掉时永久丢掉这一次的观测。
+        """
         try:
+            metrics = dict(result.usage_obs or {})
+            metrics['request_id'] = result.request_id
+            if provider is not None:
+                metrics.setdefault('provider', provider.name)
+                metrics.setdefault('protocol', str(provider.protocol or ''))
+            if req is not None:
+                metrics['observations'] = usage_probe.safe_observations(req.observations)
             self.store.add_api_call(
                 session_key=session_key[:120],
                 kind=kind,
@@ -1982,6 +1920,7 @@ class LLMGateway:
                 latency_ms=result.latency_ms,
                 ok=result.ok,
                 error_code=result.error_code,
+                metrics=metrics,
             )
         except Exception:  # noqa: BLE001 - 指标失败不影响主流程
             pass
@@ -2041,8 +1980,8 @@ class RoutingLLMGateway:
                 front_names.add(name)
             # The historical `chat` wildcard intentionally covers all non-curation
             # kinds in a mixed pool. It must not opt a chat-only provider into the
-            # isolated backend lane.
-            if kinds is None or bool(kinds & BACKGROUND_KINDS):
+            # isolated backend lane. Old foreground image_prompt flags cannot opt a provider in either.
+            if kinds is None or bool((kinds - {'image_prompt'}) & BACKGROUND_KINDS):
                 back_names.add(name)
 
         def lane(names: set[str]) -> dict:

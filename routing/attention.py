@@ -35,8 +35,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import prd
-from .likelihood import (Features, explain, resolve_threshold, score,
-                         target_ratio, weights_from_config)
+from .likelihood import Features, explain, resolve_threshold, score, target_ratio, weights_from_config
 
 logger = logging.getLogger('newGeYi.gate')
 

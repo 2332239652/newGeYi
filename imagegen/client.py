@@ -4,7 +4,7 @@
 移植自 NovelAIPainterV8 v8.1.0 的 `_guided_via_api` / `_api_call` 路径（那边是骰主验收过的），只留 newGeYi 要用的部分：
 - 鉴权：Authorization: Bearer <uai_ token>；
 - 精确参考走官方字段 `director_reference_*`，参考图要先贴到黑底画布（1024×1536 / 1536×1024 / 1472×1472），否则上游报错且会预扣积分；
-- 精确参考是 NAI V4.5 Full 专属；
+- 积分站支持 V5 和 V4.5 Full 精确参考，两者的强度上限不同；
 - POST 不重放（生图会扣积分），域名只在「连接层失败」时才换备用域名，读超时不换；
 - 响应可能是 zip（内含 png）/ 裸 PNG / JSON{images:[b64]}。
 
@@ -28,7 +28,17 @@ logger = logging.getLogger('newGeYi.imagegen.client')
 
 NAI_HOSTS = ('https://api.novelai.me', 'https://api.huamio.vip')
 MODEL_V45_FULL = 'nai-diffusion-4-5-full'
+MODEL_V5_FULL = 'nai-diffusion-5-full'
+MODEL_V5_CURATED = 'nai-diffusion-5-curated'
+MODELS = (MODEL_V5_FULL, MODEL_V5_CURATED, MODEL_V45_FULL)
+DEFAULT_MODEL = MODEL_V5_FULL
+MAX_V5_REFERENCE_STRENGTH = 5.0
 SIZES = {'portrait': (832, 1216), 'landscape': (1216, 832), 'square': (1024, 1024)}   # 都在免费包络内（≤1MP）
+
+
+def normalize_model(value) -> str:
+    model = str(value or '').strip().lower()
+    return model if model in MODELS else DEFAULT_MODEL
 
 
 class NaiError(RuntimeError):
@@ -46,10 +56,11 @@ class ImageRequest:
     width: int = 832
     height: int = 1216
     seed: int | None = None
-    model: str = MODEL_V45_FULL
-    # 精确参考：reference 是图片字节（None = 不带参考，普通文生图）
+    model: str = DEFAULT_MODEL
+    # 精确参考列表（None 或空 = 不带参考）；兼容旧的 reference 单图字段
+    references: list[dict] = field(default_factory=list)
     reference: bytes | None = None
-    ref_type: str = 'character'        # character / style / character&style
+    ref_type: str = 'character'        # character / style / character&style / outfit
     ref_strength: float = 1.0
     ref_fidelity: float = 1.0
     steps: int = 28
@@ -102,6 +113,33 @@ def pad_reference(image: bytes) -> str:
     return base64.b64encode(out.getvalue()).decode('ascii')
 
 
+def _references(req: ImageRequest) -> list[dict]:
+    refs = list(req.references or [])
+    if req.reference:
+        refs.insert(0, {'image': req.reference, 'type': req.ref_type,
+                        'strength': req.ref_strength, 'fidelity': req.ref_fidelity})
+    return [item for item in refs if isinstance(item, dict) and item.get('image')]
+
+
+def _reference_kind(value) -> str:
+    kind = str(value or 'character').strip().lower()
+    if kind == 'outfit':
+        kind = 'costume'
+    return kind if kind in ('character', 'style', 'character&style', 'costume') else 'character'
+
+
+def _reference_strength(item: dict, is_v5: bool) -> tuple[float, float]:
+    if is_v5:
+        try:
+            strength = max(0.0, min(MAX_V5_REFERENCE_STRENGTH, float(item.get('strength', 1.0))))
+        except (TypeError, ValueError):
+            strength = 1.0
+        return strength, 0.0
+    strength = _unit(item.get('strength', 1.0), 1.0)
+    fidelity = _unit(item.get('fidelity', 1.0), 1.0)
+    return strength, round(1.0 - fidelity, 4)
+
+
 def build_body(req: ImageRequest, seed: int) -> dict:
     """组装 /v1/ai/generate-image 的请求体（纯函数，方便单测）。"""
     params = {
@@ -109,15 +147,21 @@ def build_body(req: ImageRequest, seed: int) -> dict:
         'sampler': req.sampler, 'seed': int(seed), 'n_samples': 1, 'uc': req.negative or '',
         'qualityToggle': False, 'deliberate_euler_ancestral_bug': True, 'prefer_brownian': True,
     }
-    if req.reference:
-        kind = req.ref_type if req.ref_type in ('character', 'style', 'character&style') else 'character'
-        params['director_reference_images'] = [pad_reference(req.reference)]
-        params['director_reference_descriptions'] = [
-            {'caption': {'base_caption': kind, 'char_captions': []}, 'legacy_uc': False}]
-        params['director_reference_information_extracted'] = [1]
-        params['director_reference_strength_values'] = [_unit(req.ref_strength, 1.0)]
-        # 官方口径：保真度 = 1 - 次级强度
-        params['director_reference_secondary_strength_values'] = [round(1.0 - _unit(req.ref_fidelity, 1.0), 4)]
+    refs = _references(req)
+    if refs:
+        is_v5 = str(req.model).startswith('nai-diffusion-5-')
+        kinds, strengths, secondary = [], [], []
+        for item in refs:
+            strength, second = _reference_strength(item, is_v5)
+            kinds.append({'caption': {'base_caption': _reference_kind(item.get('type')), 'char_captions': []},
+                          'legacy_uc': False})
+            strengths.append(strength)
+            secondary.append(second)
+        params['director_reference_images'] = [pad_reference(item['image']) for item in refs]
+        params['director_reference_descriptions'] = kinds
+        params['director_reference_information_extracted'] = [1] * len(refs)
+        params['director_reference_strength_values'] = strengths
+        params['director_reference_secondary_strength_values'] = secondary
     params.update(req.extra or {})
     return {'input': req.prompt, 'model': req.model, 'action': 'generate', 'parameters': params}
 

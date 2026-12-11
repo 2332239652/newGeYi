@@ -36,7 +36,8 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix='geyi_episode_gov_')
         self.store = SQLiteStore(os.path.join(self.tmp.name, 's.sqlite3'))
         # 不能是空字典：EpisodeMemory 里 `config or {}` 会把空字典换成另一个新字典，测试里改的配置就不生效了
-        self.config = {'memory_episodes_enabled': True}
+        # card_image_enabled=False：本文件断言文字回复；图片版见 test_cards.py
+        self.config = {'memory_episodes_enabled': True, 'card_image_enabled': False}
         self.episodes = EpisodeMemory(self.store, self.config)
 
     def tearDown(self):
@@ -248,7 +249,7 @@ class DisplayTest(Base):
         for _ in range(3):
             self.commitment_row(self.session, 'cancelled', age_days=20, content='过期的', result=EXPIRED_RESULT_PREFIX + '：超过 14 天未确认')
         out = self.run_cmd('我的约定')
-        self.assertIn('（未完成）：正在进行的约定', out)
+        self.assertIn('（已确认未完成）：正在进行的约定', out)
         self.assertIn('（已完成）：已经完成的约定', out)
         self.assertIn('待确认的提议（共 8 条，只显示最近 5 条）', out)
         self.assertEqual(sum(1 for i in range(8) if f'提议内容{i}' in out), 5)

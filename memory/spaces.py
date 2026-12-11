@@ -1,7 +1,8 @@
 # -*- encoding: utf-8 -*-
 """完整会话级剧情空间。
 
-current_space 只读；ensure_space 仅首次迁移旧剧情开关，已有 chat 须显式续接。
+current_space 只读；ensure_exploration_space 迁移旧剧情开关（开关不再建篇章），
+已有 chat 须显式续接（resume_story / new_story 才分配篇章）。
 切换在同一短事务中保存空间、scene 代际和历史边界，不删除任何原始消息。
 历史记录应优先按 metadata.space_id 过滤；boundary 是旧记录的兼容水位，
 source_seq/buffer_id 均为切换前已存在记录的上界，同秒记录不要只凭 ts 判断。
@@ -16,6 +17,10 @@ import uuid
 SPACE_PREFIX = 'memory.space:'
 STORIES_PREFIX = 'memory.stories:'
 BOUNDARY_PREFIX = 'memory.space_boundary:'
+# 「剧情模式」= 世界书增量的独立开关，与空间解耦：开着只是多注入几条设定，
+# 不建篇章、不暂停、不碰设定卡。旧键 `story_mode:<会话>` 只作为一次性迁移的输入。
+EXPLORATION_PREFIX = 'memory.exploration:'
+LEGACY_STORY_MODE_PREFIX = 'story_mode:'
 
 
 def current_space(store, session_key: str) -> str:
@@ -62,7 +67,66 @@ def space_boundary(store, session_key: str, space_id: str | None = None) -> dict
         return {'source_seq': 0, 'ts': 0, 'buffer_id': 0}
 
 
-def _switch(store, conn, session_key: str, space_id: str) -> str:
+def _derive_exploration(store, session_key: str) -> bool:
+    """新键缺失时的只读推导——预览、还没收到第一条消息时的直接命令也要准。
+
+    旧代码里世界书增量看的是「有没有进篇章」，所以：
+    - 带卡沉浸：旧开关是沉浸命令自动写的，不算玩家主动探索 → False；
+    - 无卡且还活跃的旧 story 空间：一直在享受扩展 → 即使缺旧 flag 也算 True；
+    - 其余（在 chat）：沿用旧 flag 的真值。
+    """
+    space = current_space(store, session_key)
+    if space.startswith('story:'):
+        return not _carded(store, session_key, space)
+    legacy = str(store.get_setting(LEGACY_STORY_MODE_PREFIX + session_key) or '').strip()
+    return legacy in ('1', 'on', 'true', 'True')
+
+
+def exploration_enabled(store, session_key: str) -> bool:
+    """只读：「剧情模式」开着吗（世界书单轮注入上限提高）。
+
+    新键优先；没写过就按老状态推导（见 `_derive_exploration`）。读值公式只此一处。
+    """
+    value = store.get_setting(EXPLORATION_PREFIX + session_key)
+    if value is None:
+        return _derive_exploration(store, session_key)
+    return str(value).strip() in ('1', 'on', 'true', 'True')
+
+
+def set_exploration(store, session_key: str, enabled: bool) -> None:
+    """写「剧情模式」开关；不建篇章、不暂停、不碰设定卡。"""
+    store.set_setting(EXPLORATION_PREFIX + session_key, '1' if enabled else '')
+
+
+def _carded(store, session_key: str, space_id: str) -> bool:
+    """这个空间是不是沉浸篇章（带设定卡）。延迟导入避免与 immersion 互相导入。"""
+    if not str(space_id or '').startswith('story:'):
+        return False
+    from .immersion import get_card
+    return get_card(store, session_key, space_id) is not None
+
+
+def ensure_exploration_space(store, session_key: str) -> str:
+    """冻结消息时调用：把旧状态搬到「探索开关 + 沉浸篇章」两套独立状态上，返回当前空间。
+
+    幂等，且**两步各自独立**：
+    - 开关：新键没写过就按 `_derive_exploration` 落一次值；写过就尊重现值，不覆盖
+      （管理员重置等入口可能先写过这个键）；
+    - 归位：只要还停在**无卡普通篇章**（旧「剧情模式开」留下的），就退回日常——
+      历史/约定/回顾/旧编号全留着，这一刻不生成篇章小结（不是玩家真的演完）。
+      每次都检查，所以先被别人写过开关的会话也不会永远卡在旧篇章里。
+    - 旧 `story_mode:` 键**不清**：加法式兼容、回滚可读，新写入的空值本身就防止二次导入。
+    """
+    with store.transaction() as conn:
+        if store.get_setting(EXPLORATION_PREFIX + session_key) is None:
+            set_exploration(store, session_key, _derive_exploration(store, session_key))
+        space = current_space(store, session_key)
+        if space.startswith('story:') and not _carded(store, session_key, space):
+            _switch(store, conn, session_key, 'chat', recap=False)
+        return current_space(store, session_key)
+
+
+def _switch(store, conn, session_key: str, space_id: str, recap: bool = True) -> str:
     previous = store.get_setting(SPACE_PREFIX + session_key)
     if previous == space_id:
         return space_id
@@ -84,7 +148,7 @@ def _switch(store, conn, session_key: str, space_id: str) -> str:
     store.set_setting(generation_key, generation + 1)
     conn.execute('DELETE FROM settings WHERE key IN (?,?)',
                  ('scene:' + session_key, 'scene.fail_until:' + session_key))
-    if str(previous or '').startswith('story:'):
+    if recap and str(previous or '').startswith('story:'):
         # 离开一段剧情：留下篇章小结，回到日常后她还记得（见 story_recap.py）。
         # 延迟导入避免与 story_recap 互相导入；mark_exit 自己吞异常，不会拦住退出。
         from .story_recap import mark_exit
@@ -101,16 +165,6 @@ def _new_story(store, conn, session_key: str, title: str) -> str:
     return _switch(store, conn, session_key, space_id)
 
 
-def ensure_space(store, session_key: str, story_on: bool) -> str:
-    """首次有旧剧情开关时创建篇章；重复调用不改变 scene 代际。"""
-    with store.transaction() as conn:
-        if store.get_setting(SPACE_PREFIX + session_key) is not None:
-            return current_space(store, session_key)
-        if story_on:
-            return _new_story(store, conn, session_key, '')
-        return _switch(store, conn, session_key, 'chat')
-
-
 def new_story(store, session_key: str, title: str = '') -> str:
     """明确新开/重开始终分配新的 UUID，即便标题相同。"""
     with store.transaction() as conn:
@@ -124,9 +178,9 @@ def pause_story(store, session_key: str) -> str:
 
 
 def resume_story(store, session_key: str, selector: str = '') -> str:
-    """空选择续接最近篇章；支持列表编号、精确标题、完整空间 ID。
+    """续接篇章；支持列表编号、精确标题、完整空间 ID。
 
-    没有篇章或选择歧义时抛出 ValueError，由命令给出统一选择提示。
+    无参时续接最近的带卡篇章；旧的无卡篇章须明确选择。
     """
     with store.transaction() as conn:
         rows = list_stories(store, session_key)
@@ -134,8 +188,12 @@ def resume_story(store, session_key: str, selector: str = '') -> str:
         if not rows:
             raise ValueError('暂无可续接的篇章')
         if not value:
+            carded = [item for item in rows if _carded(store, session_key, item['space_id'])]
             last = store.get_setting('memory.last_story:' + session_key)
-            row = next((item for item in rows if item['space_id'] == last), rows[-1])
+            if carded:
+                row = next((item for item in carded if item['space_id'] == last), carded[-1])
+            else:
+                raise ValueError('请选择要续接的篇章编号')
         elif value.isdecimal():
             number = int(value)
             if number < 1 or number > len(rows):

@@ -44,6 +44,8 @@ def make_msg(text, is_group, target, sender_id=STRANGER, sender_name='Oracle'):
 
 
 class FakeStore:
+    """只读假表：连 set_setting 都没有，验证记账失败也绝不挡住回复。"""
+
     def __init__(self):
         self.settings = {}
 

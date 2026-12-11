@@ -4,6 +4,7 @@
 全部离线：没有网络、没有真实 API、没有真实 SQLite（用内存 FakeStore）。
 """
 
+import contextlib
 import os
 import sys
 import tempfile
@@ -27,7 +28,11 @@ BASE = __import__('time').mktime((2026, 5, 6, 12, 0, 0, 0, 1, -1))
 
 
 class FakeStore:
-    """够用的 settings 表：只实现 get_setting / set_setting。"""
+    """够用的 settings 表：只实现 get_setting / set_setting，外加一个透明的 transaction。
+
+    额度记账要求写在同一个事务里（见 PrivateGate.commit），这里给个空实现就够：
+    假表本来就没有并发，事务边界在这层没有可观察效果。
+    """
 
     def __init__(self, settings=None):
         self.settings = dict(settings or {})
@@ -38,6 +43,9 @@ class FakeStore:
 
     def set_setting(self, key, value):
         self.settings[key] = str(value)
+
+    def transaction(self):
+        return contextlib.nullcontext()
 
 
 class FakeEpisodes:

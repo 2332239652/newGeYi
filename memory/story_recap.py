@@ -12,13 +12,15 @@
 
 流程
 ----
-1. **离开篇章的任何路径**（沉浸/剧情模式关、新建/重开/续接别的篇章、骰主重置）都经过
+1. **离开沉浸篇章的任何路径**（沉浸模式关、新建/重开/续接别的篇章、骰主重置）都经过
    `spaces._switch`，它在那里调 `mark_exit`：**立刻**写一份不依赖模型的保底小结
-   （篇章名 + 设定卡 + 已记下的经历和约定），并登记「待生成」；
+   （篇章名 + 设定卡 + 已记下的经历和约定），并登记「待生成」。
+   普通篇章（没挂设定卡的）不生成小结——回顾只属于沉浸故事；
 2. 后台 `StoryRecapKeeper` 巡检待生成项，用便宜渠道（`kind='scene'`）把对话压成正式小结，覆盖保底版；
    失败退避重试，三次不成就放弃，保底版继续有效——所以**不会因为模型挂了就什么都没记**；
-3. 回到日常聊天时 `recall_block` 取最近一段（以及与当前话题相关的一段）注入；
-   未完成的约定从约定表**实时**取，不会把已经完成的约定说成还在等。
+3. 回到日常聊天时，只有对方聊到这段故事（标题/小结与当前话题有词重合）才注入，
+   **不再常驻最近一份**；想主动回看用「剧情回顾」。未确认的提议与已确认未完成的约定分开取
+   （`proposed_commitments` / `open_commitments`），都实时查表，不会把已经完成的约定说成还在等。
 
 只做私聊：群里的篇章是全群共用的，一个人的小结不该出现在别人面前。
 """
@@ -131,12 +133,11 @@ def turn_count(store, session_key: str, space_id: str) -> int:
     return int(row[0]) if row else 0
 
 
-def open_commitments(store, session_key: str, space_id: str, limit: int = 2) -> list[str]:
-    """这个篇章里**现在**还没完成的约定（实时查表，已完成/取消的不会再被说成"还在等"）。"""
+def _commitment_lines(store, session_key: str, space_id: str, status: str, limit: int) -> list[str]:
     rows = store._conn().execute(
         'SELECT content, due_text FROM memory_commitments WHERE session_key=? AND space_id=? '
-        "AND status IN ('open','proposed') ORDER BY updated_at DESC, id DESC LIMIT ?",
-        (session_key, space_id, int(limit))).fetchall()
+        'AND status=? ORDER BY updated_at DESC, id DESC LIMIT ?',
+        (session_key, space_id, status, int(limit))).fetchall()
     out = []
     for content, due in rows:
         text = _squash(content, 60)
@@ -144,6 +145,19 @@ def open_commitments(store, session_key: str, space_id: str, limit: int = 2) -> 
             text += '（期限：%s）' % _squash(due, 20)
         out.append(text)
     return out
+
+
+def open_commitments(store, session_key: str, space_id: str, limit: int = 2) -> list[str]:
+    """这个篇章里**已确认、还没完成**的约定（实时查表，已完成/取消的不会再被说成「还在等」）。
+
+    只算 `open`：`proposed` 是还没被点头的提议，不能算「未完成的约定」（见 `proposed_commitments`）。
+    """
+    return _commitment_lines(store, session_key, space_id, 'open', limit)
+
+
+def proposed_commitments(store, session_key: str, space_id: str, limit: int = 3) -> list[str]:
+    """这个篇章里**待确认**的提议（对方提过、还没成约定）。单独展示，不混进未完成。"""
+    return _commitment_lines(store, session_key, space_id, 'proposed', limit)
 
 
 def build_fallback(store, session_key: str, space_id: str, title: str) -> str:
@@ -167,7 +181,10 @@ def build_fallback(store, session_key: str, space_id: str, title: str) -> str:
 
 
 def mark_exit(store, session_key: str, space_id: str, now: float | None = None) -> bool:
-    """离开某个篇章：写保底小结并登记「待生成」。只处理私聊里的 story:* 空间。
+    """离开某个**沉浸篇章**：写保底小结并登记「待生成」。只处理私聊里的带卡 story:* 空间。
+
+    剧情回顾只属于沉浸篇章——普通篇章（旧「剧情模式开」留下的、没挂设定卡的）不留小结，
+    它们只是聊天分区，离开时不生成故事回顾，也不再往回顾列表里堆东西。
 
     由 `spaces._switch` 在切换事务里调用；任何异常都吞掉并记日志——
     小结是锦上添花的记忆，绝不能让它阻止玩家退出剧情。
@@ -176,10 +193,12 @@ def mark_exit(store, session_key: str, space_id: str, now: float | None = None) 
         if not is_private(session_key) or not str(space_id or '').startswith('story:'):
             return False
         from . import immersion as immersion_mod
+        card = immersion_mod.get_card(store, session_key, space_id)
+        if card is None:
+            return False                                   # 普通篇章：不生成回顾
         count = turn_count(store, session_key, space_id)
-        has_card = bool(immersion_mod.fields_of(immersion_mod.get_card(store, session_key, space_id)))
-        if count == 0 and not has_card:
-            return False                                   # 开了又立刻关，没有内容可记
+        if count == 0 and not immersion_mod.fields_of(card):
+            return False                                   # 空卡、又一句没聊：没什么可记
         exact = time.time() if now is None else float(now)
         stamp = int(exact)
         title = _title_of(store, session_key, space_id)
@@ -202,6 +221,9 @@ def mark_exit(store, session_key: str, space_id: str, now: float | None = None) 
                     'covered_seq': 0,
                     'updated_at': stamp}
         data['turns'] = count
+        # 来源标记：这份小结是「沉浸篇章」留下的。旧普通篇章的小结没有这个标记，
+        # 于是只在「剧情回顾」里手动可见，不会因为篇章后来补了设定卡就自动混进日常。
+        data['immersion'] = True
         _save(store, session_key, space_id, data)
         store.set_setting(_key(PENDING_PREFIX, session_key, space_id), str(stamp))
         store.set_setting(_key(FAIL_PREFIX, session_key, space_id), '')
@@ -242,40 +264,45 @@ def _bigrams(text: str) -> set:
     return {clean[i:i + 2] for i in range(len(clean) - 1)}
 
 
+def _recap_rows(store, session_key: str) -> list[dict]:
+    """有故事可讲的回顾：只算**沉浸篇章**留下的（带 `immersion` 来源标记）。
+
+    旧普通篇章的小结没有这个标记——它们在「剧情回顾」里手动可看，
+    但不会因为那一篇后来补了设定卡就自动混进日常注入。
+    """
+    return [row for row in list_recaps(store, session_key) if row.get('immersion')]
+
+
 def recall_block(store, session_key: str, space_id: str, query: str,
                  max_chars: int = 700, now: float | None = None) -> str:
     """日常聊天（chat 空间）里注入的「你们一起演过的故事」；其它情况返回空串。
 
-    取最近结束的一段；如果还有另一段与当前话题有 ≥2 个二字词重合，也带上（最多两段）。
+    **只按当前话题命中**，不再常驻最近一份：对方聊到这段故事时才提，
+    免得每句话都带出一段剧情、把日常聊天变成念摘要。想看全文用「剧情回顾」。
+    命中要求与标题/小结有 ≥2 个二字词重合，取最相关的一份。
     """
     if space_id != 'chat' or not is_private(session_key) or max_chars <= 0:
         return ''
-    recaps = list_recaps(store, session_key)
-    if not recaps:
-        return ''
-    picked = [recaps[-1]]
     topic = _bigrams(query)
-    if topic and len(recaps) > 1:
-        best, best_score = None, 1
-        for row in recaps[:-1]:
-            score = len(topic & _bigrams(row.get('title', '') + row.get('summary', '')))
-            if score > best_score:
-                best, best_score = row, score
-        if best is not None:
-            picked.append(best)
-    lines = []
-    for row in picked:
-        day = time.strftime('%Y-%m-%d', time.localtime(int(row.get('ended_at') or 0))) if row.get('ended_at') else ''
-        text = '- 「%s」%s：%s' % (row.get('title') or '剧情', f'（{day} 退出）' if day else '',
-                                _squash(row.get('summary'), PER_RECAP_INJECT))
-        pending = open_commitments(store, session_key, row['space_id'])
-        if pending and '未完成的约定' not in text:
-            text += '；剧情里还没完成的约定：' + '；'.join(pending)
-        if row.get('status') == 'fallback':
-            text += '（小结较简略）'
-        lines.append(text)
+    if not topic:
+        return ''
+    best, best_score = None, 1
+    for row in _recap_rows(store, session_key):
+        score = len(topic & _bigrams(str(row.get('title') or '') + str(row.get('summary') or '')))
+        if score > best_score:
+            best, best_score = row, score
+    if best is None:
+        return ''
+    day = time.strftime('%Y-%m-%d', time.localtime(int(best.get('ended_at') or 0))) if best.get('ended_at') else ''
+    text = '- 「%s」%s：%s' % (best.get('title') or '剧情', f'（{day} 退出）' if day else '',
+                            _squash(best.get('summary'), PER_RECAP_INJECT))
+    pending = open_commitments(store, session_key, best['space_id'])
+    if pending:
+        text += '；剧情里已确认、还没完成的约定：' + '；'.join(pending)
+    if best.get('status') == 'fallback':
+        text += '（小结较简略）'
     block = ('【你们一起演过的故事（剧情里发生的事，不是现实；这是你们的共同回忆，可以自然聊起，'
-             '但别把它当成对方现实生活里的事实，也别说得比记录更详细）】\n' + '\n'.join(lines))
+             '但别把它当成对方现实生活里的事实，也别说得比记录更详细）】\n' + text)
     return block[:max_chars]
 
 

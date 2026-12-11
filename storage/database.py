@@ -13,6 +13,8 @@ import math
 import time
 from typing import Any, Optional
 
+from . import usage_store
+
 # 事实判重用的归一化键：只留实义字符（中文、字母、数字），标点空白一律丢掉。
 # 这样「我喜欢喝牛奶。」和「我喜欢喝牛奶」会被认成同一条。
 _KEEP_RE = re.compile(r'[^\w\u4e00-\u9fff]+')
@@ -485,6 +487,7 @@ class SQLiteStore:
         conn = self._conn()
         self._migrate(conn)
         conn.executescript(_SCHEMA)
+        usage_store.migrate(conn)      # 观测列必须在建表后补；老迁移顺序（先 _migrate 后建表）不动
         if self.get_setting('schema_version') is None:
             self.set_setting('schema_version', '1')
         # 一次性清掉第一版用本地分词硬灌的关键词（噪音，见 backfill_fact_keywords 的注释）。
@@ -533,7 +536,6 @@ class SQLiteStore:
                 conn.execute('ALTER TABLE user_impressions_v2 RENAME TO user_impressions')
         except sqlite3.Error:
             pass
-
         try:
             hcols = {row[1] for row in conn.execute('PRAGMA table_info(user_impressions_history)')}
             if hcols and 'scope' not in hcols:
@@ -541,7 +543,6 @@ class SQLiteStore:
                 conn.execute("UPDATE user_impressions_history SET scope='group' WHERE scope IS NULL OR scope=''")
         except sqlite3.Error:
             pass
-
         # 事实关键词（写入端摊平语义，检索端做字面匹配用）：老库补列
         try:
             fcols = {row[1] for row in conn.execute('PRAGMA table_info(user_facts)')}
@@ -549,7 +550,6 @@ class SQLiteStore:
                 conn.execute("ALTER TABLE user_facts ADD COLUMN keywords TEXT DEFAULT ''")
         except sqlite3.Error:
             pass
-
         # 印象历史表是后加的：第一次建好后，把**当前**这批印象作为第一版补进去，
         # 否则老库的历史是空的，回溯时看不到"最初她是怎么看这个人的"。
         try:
@@ -718,26 +718,30 @@ class SQLiteStore:
         error_code: str = '',
         cached_tokens: int = 0,
         cache_reported: bool = False,
+        metrics: dict | None = None,
     ) -> None:
         self._conn().execute(
             'INSERT INTO api_calls(day, ts, session_key, kind, model, in_tokens, out_tokens, '
-            'cached_tokens, cache_reported, latency_ms, ok, error_code) '
-            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+            'cached_tokens, cache_reported, latency_ms, ok, error_code, '
+            'provider, protocol, request_id, usage_envelope, usage_keys, usage_in_reported, '
+            'usage_out_reported, cache_state, cache_field, cache_write_tokens, observations) '
+            'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (time.strftime('%Y-%m-%d'), int(time.time()), session_key, kind, model,
              in_tokens, out_tokens, int(cached_tokens or 0), 1 if cache_reported else 0,
-             latency_ms, 1 if ok else 0, error_code),
+             latency_ms, 1 if ok else 0, error_code, *usage_store.row_values(metrics)),
         )
+
+    def usage_stats_by_provider(self, days: int = 1) -> list[dict]:
+        """按实际 provider / kind / scope 汇总用量（覆盖率与仅已报告命中率分开，详见 storage/usage_store）。"""
+        return usage_store.stats_by_provider(self._conn(), days)
 
     def today_stats(self) -> dict:
         """今日统计：调用数、输入/输出 token、命中缓存的输入 token、总消耗。
 
-        `total_tokens`（2026-11-08 新增）：骰主要的是「今天一共花掉多少 token」这一个数，
-        以前得自己在「今日用量」里把输入和输出加起来。失败调用的行也算在内——
-        上游已经计费了就该算，何况失败的多数根本没有 usage，加不加都是 0。
-
-        `cache_reported_calls`（2026-11-09）：有几次调用的 usage 里**真的带了**缓存字段。
-        为 0 说明这一天的渠道根本没透传，界面会据此显示「未上报」而不是让人以为
-        「缓存优化没生效」。
+        `total_tokens`（2026-11-08）：骰主要的是「今天一共花掉多少 token」这一个数；失败调用也算在内
+        ——上游已经计费了就该算。`cache_reported_calls`（2026-11-09）：有几次调用的 usage 里
+        **真的带了**缓存字段；为 0 说明这一天渠道没透传，界面据此显示「未上报」，
+        而不是让人以为「缓存优化没生效」。
         """
         day = time.strftime('%Y-%m-%d')
         row = self._conn().execute(
@@ -765,12 +769,8 @@ class SQLiteStore:
     def today_stats_by_kind(self) -> list[dict]:
         """今天按用途拆账：kind / 次数 / 输入 / 输出 / 合计 token（大的排前面）。
 
-        拆账的意义在于回答「钱到底花在哪」——搭话判断、主动回复、被动回复、
-        记忆提炼的单价和频次差着一个量级，混成一个总数什么也看不出来。
-
-        2026-11-08：以前只统计输入 token，而「记忆提炼」恰恰是输入巨大、输出很小
-        的一类（一轮几十条消息压进去、只吐一小段 JSON）。只看输入会把它算成
-        头号开销，看合计才对得上账单。
+        拆账是为了回答「钱到底花在哪」：搭话判断、主动回复、记忆提炼的单价与频次差着一个
+        量级。2026-11-08 起也统计合计——「记忆提炼」输入巨大、输出很小，只看输入会算错。
         """
         day = time.strftime('%Y-%m-%d')
         rows = self._conn().execute(
@@ -1232,7 +1232,7 @@ class SQLiteStore:
             conn.execute('DELETE FROM settings WHERE key=?', ('rel_mild:' + str(session_key),))
             # 篇章小结（私聊剧情的共同回忆）与沉浸设定卡一样属于这个人，一并清掉
             for prefix in ('story.recap:', 'story.recap_pending:', 'story.recap_fail:', 'immersion.card:',
-                           'story.ledger:'):
+                           'story.ledger:', 'chapter.reminder:'):
                 full = prefix + str(session_key) + ':'
                 conn.execute('DELETE FROM settings WHERE substr(key,1,?)=?', (len(full), full))
             # 旁白的每日次数是按人记的（不是按会话）：忘了我 = 重新开始，次数一并清零

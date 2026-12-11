@@ -717,26 +717,24 @@ class ServiceTest(unittest.TestCase):
 
     def test_story_mode_toggle_and_prompt_injection(self):
         msg = make_msg('跟我讲讲清泉镇', sender_id=self.uid)
-        # 开启前：日常模式，不注入【剧情探索模式】
-        sys_before = self.rt.prompt_builder.build(msg)[0]['content']
-        self.assertNotIn('【剧情探索模式', sys_before)
-        # 执行指令开启剧情模式
+        key = msg.session.as_text()
+        # 开启前：日常模式
+        self.assertNotIn('【剧情探索模式', self.rt.prompt_builder.build(msg)[0]['content'])
+        # 执行指令开启剧情模式：只动世界书增量，不建篇章、不加长提示
         reply_on = self.rt.commands._cmd_story_mode_toggle(msg, True)
-        from newGeYi.memory.spaces import current_space, list_stories
-        self.assertIn('已开启剧情模式', reply_on)
-        story_space = current_space(self.rt.store, msg.session.as_text())
-        self.assertTrue(story_space.startswith('story:'))
-        self.assertIn(story_space, [row['space_id'] for row in list_stories(self.rt.store, msg.session.as_text())])
+        from newGeYi.memory.spaces import current_space, exploration_enabled, list_stories
+        self.assertIn('剧情模式已开启', reply_on)
+        self.assertTrue(exploration_enabled(self.rt.store, key))
+        self.assertEqual(current_space(self.rt.store, key), 'chat')           # 不建篇章
+        self.assertEqual(list_stories(self.rt.store, key), [])
         self.assertIn('开启', self.rt.commands._cmd_story_mode_status(msg))
         self.assertIn(self.uid, self.rt.commands._cmd_story_mode_list(msg))
-        sys_after = self.rt.prompt_builder.build(msg)[0]['content']
-        self.assertIn('【剧情探索模式', sys_after)
-        # 关闭剧情模式
-        reply_off = self.rt.commands._cmd_story_mode_toggle(msg, False)
-        self.assertIn('已切回日常聊天', reply_off)
-        self.assertEqual(current_space(self.rt.store, msg.session.as_text()), 'chat')
-        self.assertIn(story_space, [row['space_id'] for row in list_stories(self.rt.store, msg.session.as_text())])
         self.assertNotIn('【剧情探索模式', self.rt.prompt_builder.build(msg)[0]['content'])
+        # 关闭剧情模式：只是回到日常注入上限
+        reply_off = self.rt.commands._cmd_story_mode_toggle(msg, False)
+        self.assertIn('剧情模式已关闭', reply_off)
+        self.assertFalse(exploration_enabled(self.rt.store, key))
+        self.assertEqual(current_space(self.rt.store, key), 'chat')
 
 
 @requires_full_worldbook

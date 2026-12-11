@@ -176,8 +176,9 @@ class CommandsTest(unittest.TestCase):
 
     def test_admin_menu_lists_command(self):
         menu = self.router._cmd_admin_menu(make_msg())
-        self.assertIn('[本群] ai过滤 高/低/关', menu)
-        self.assertIn('[本群] 本群其他AI 添加 <QQ> <昵称> | 删除 <QQ> | 列表 | 清空', menu)
+        # 菜单由指令登记表生成，各条指令按分区合并成一行；这里只验证「列出了这条指令的用法」，不绑定版面
+        self.assertIn('ai过滤 高/低/关', menu)
+        self.assertIn('本群其他AI 添加 <QQ> <昵称> | 删除 <QQ> | 列表 | 清空', menu)
 
     def test_ordinary_member_denied(self):
         self.is_master = False
@@ -359,7 +360,7 @@ class RendererMaskTest(unittest.TestCase):
                                                ignore_cleanup_errors=True)
         self.store = SQLiteStore(os.path.join(self.tmp.name, 'test.sqlite3'))
         self.addCleanup(self.store.close)
-        self.renderer = Renderer({'reply_audit_enabled': False, 'religion_guard_enabled': False})
+        self.renderer = Renderer({'reply_audit_enabled': False})
         self.renderer.store = self.store
         group_other_ai.add_entry(self.store, GROUP_KEY, '123456789', '小星')
 
@@ -684,7 +685,7 @@ class LowModeMaskTest(unittest.TestCase):
                                                ignore_cleanup_errors=True)
         self.store = SQLiteStore(os.path.join(self.tmp.name, 'test.sqlite3'))
         self.addCleanup(self.store.close)
-        self.renderer = Renderer({'reply_audit_enabled': False, 'religion_guard_enabled': False})
+        self.renderer = Renderer({'reply_audit_enabled': False})
         self.renderer.store = self.store
         group_other_ai.add_entry(self.store, GROUP_KEY, '123456789', '小星')
         self.assertTrue(group_other_ai.set_mode(self.store, GROUP_KEY, '低'))
@@ -801,7 +802,7 @@ class ModeCommandTest(unittest.TestCase):
         return self.replies[-1] if self.replies else ''
 
     def test_menu_has_filter_mode(self):
-        self.assertIn('[本群] ai过滤 高/低/关', self.router._cmd_admin_menu(make_msg()))
+        self.assertIn('ai过滤 高/低/关', self.router._cmd_admin_menu(make_msg()))
 
     def test_admin_sets_all_modes_and_status(self):
         for text, expected in (('ai过滤 低', '低'), ('ai过滤 关', '关'), ('ai过滤 高', '高')):

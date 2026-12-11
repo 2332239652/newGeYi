@@ -57,6 +57,10 @@ class FakeGateway:
 
 GOOD = '对方扮演三级冒险家，在清泉镇和歌伊相遇后一起去镜湖看了日落，约好下次带面包再去，湖边聊了很多旅途见闻。'
 
+# 一条能跟「海边」那篇（标题 + 保底小结里的『三级冒险家』）对上两处的话题，
+# 召回只按话题命中，随便一句「你好」是带不出故事的。
+TOPIC = '还记得我们在海边当三级冒险家那次吗'
+
 
 class _Base(unittest.TestCase):
     def setUp(self):
@@ -72,7 +76,8 @@ class _Base(unittest.TestCase):
         self.store.add_turn(self.key, role, text, UID if role == 'user' else '', '玩家' if role == 'user' else '',
                             metadata={'space_id': space})
 
-    def story_with_talk(self, title='海边', lines=3, immersion=False):
+    def story_with_talk(self, title='海边', lines=3, immersion=True):
+        # 小结只属于带设定卡的沉浸篇章（2026-11-27 起普通篇章不再留小结），默认就建带卡的
         space = new_story(self.store, self.key, title)
         if immersion:
             imm.create_card(self.store, self.key, space)
@@ -107,7 +112,8 @@ class ExitHookTest(_Base):
         for needle in ('三级冒险家', '一起在湖边看了日落'):
             self.assertIn(needle, recap['summary'])
         self.assertNotIn('下次带面包去镜湖', recap['summary'])                 # 约定状态会变，不冻结进小结
-        self.assertIn('下次带面包去镜湖', rc.recall_block(self.store, self.key, 'chat', '你好'))   # 召回时实时取
+        # 召回时实时取（只按话题命中，TOPIC 与该篇标题/小结对得上）
+        self.assertIn('下次带面包去镜湖', rc.recall_block(self.store, self.key, 'chat', TOPIC))
         self.assertEqual(recap['turns'], 6)
         self.assertIn((self.key, space), [pair for pair in
                       rc.StoryRecapKeeper({}, self.store, None).pending()])
@@ -115,6 +121,7 @@ class ExitHookTest(_Base):
     def test_every_exit_path_is_covered(self):
         first = self.story_with_talk('甲')
         second = new_story(self.store, self.key, '乙')                       # 直接换另一个篇章
+        imm.create_card(self.store, self.key, second)                        # 只有沉浸篇章才留小结
         self.assertIsNotNone(rc.get_recap(self.store, self.key, first))
         self.turn('user', '乙里的话', second)
         resume_story(self.store, self.key, '1')                              # 续接别的篇章 = 离开乙
@@ -167,7 +174,7 @@ class RecallTest(_Base):
         pause_story(self.store, self.key)
         return space
 
-    def block(self, space='chat', query='你好', key=None):
+    def block(self, space='chat', query=TOPIC, key=None):
         return rc.recall_block(self.store, key or self.key, space, query)
 
     def test_daily_chat_gets_a_labelled_block_but_story_and_group_do_not(self):
@@ -177,8 +184,8 @@ class RecallTest(_Base):
         self.assertIn('不是现实', text)
         self.assertIn('「海边」', text)
         self.assertEqual(self.block(space=space), '')                          # 剧情里自己有完整历史
-        self.assertEqual(rc.recall_block(self.store, key_of('group'), 'chat', '你好'), '')
-        self.assertEqual(rc.recall_block(self.store, self.key, 'chat', '你好', max_chars=0), '')
+        self.assertEqual(rc.recall_block(self.store, key_of('group'), 'chat', TOPIC), '')
+        self.assertEqual(rc.recall_block(self.store, self.key, 'chat', TOPIC, max_chars=0), '')
 
     def test_open_commitments_are_read_live_not_frozen_at_exit(self):
         space = self.story_with_talk()
@@ -198,19 +205,21 @@ class RecallTest(_Base):
         self.assertIn(GOOD[:30], text)
         self.assertNotIn('小结较简略', text)
 
-    def test_latest_always_and_related_older_one_by_topic(self):
+    def test_only_topic_matched_recap_is_injected(self):
+        # 不再常驻最近一份：对方不提，就一句都不带出来
         old = self.story_with_talk('山里露营')
         pause_story(self.store, self.key)
         rc.StoryRecapKeeper({}, self.store, FakeGateway(['对方扮演猎人，和歌伊在后山露营，看了流星雨，聊起各自的故乡和旅途。'])
                             ).process(self.key, old)
-        new = self.story_with_talk('湖边约会')
+        self.story_with_talk('湖边约会')
         pause_story(self.store, self.key)
-        text = self.block(query='今天天气不错')
+        self.assertEqual(self.block(query='今天天气不错'), '')
+        text = self.block(query='还记得我们在山里露营看的流星雨吗')
+        self.assertIn('山里露营', text)                                        # 说到哪段就带哪段
+        self.assertNotIn('湖边约会', text)
+        text = self.block(query='湖边约会那天')
         self.assertIn('湖边约会', text)
-        self.assertNotIn('山里露营', text)                                      # 无关话题只带最近一段
-        text = self.block(query='还记得我们在后山看的流星雨吗')
-        self.assertIn('湖边约会', text)
-        self.assertIn('山里露营', text)
+        self.assertNotIn('山里露营', text)
 
     def test_block_respects_budget(self):
         self.exited()
@@ -364,11 +373,11 @@ class CommandAndForgetTest(_Base):
         self.assertIsNotNone(rc.get_recap(self.store, self.key, space))
         self.run_cmd('剧情模式开')
         self.turn('user', '普通剧情里的话', current_space(self.store, self.key))
-        self.assertIn('剧情回顾', self.run_cmd('剧情模式关'))
-        self.assertNotIn('剧情回顾', self.run_cmd('剧情模式关'))              # 不在剧情里就不乱承诺
+        # 剧情模式只管世界书增量：不碰篇章，也就不承诺「剧情回顾」
+        self.assertNotIn('剧情回顾', self.run_cmd('剧情模式关'))
 
     def test_review_list_detail_delete(self):
-        self.assertIn('还没有留下小结', self.run_cmd('剧情回顾'))
+        self.assertIn('还没有篇章小结', self.run_cmd('剧情回顾'))
         space = self.story_with_talk('海边', immersion=True)
         self.commitment(space)
         pause_story(self.store, self.key)
@@ -420,32 +429,34 @@ class PromptIntegrationTest(unittest.TestCase):
         self.key = self.session.as_text()
         store = self.rt.store
         space = new_story(store, self.key, '镜湖日落')
+        imm.create_card(store, self.key, space)                               # 小结只属于沉浸篇章
         store.add_turn(self.key, 'user', '我们去镜湖看日落吧', self.uid, 'x', metadata={'space_id': space})
         store.add_turn(self.key, 'assistant', '好呀', metadata={'space_id': space})
         self.space = space
         pause_story(store, self.key)
 
-    def msg(self, space):
+    def msg(self, space, text='今天过得怎么样'):
         import dataclasses
         base = IncomingMessage(
-            session=self.session, message_id='m', sender_id=self.uid, sender_name='玩家', text='今天过得怎么样',
-            raw_text='今天过得怎么样', is_group=False, mentioned_bot=False, event=None, proc=None,
+            session=self.session, message_id='m', sender_id=self.uid, sender_name='玩家', text=text,
+            raw_text=text, is_group=False, mentioned_bot=False, event=None, proc=None,
             arrival_seq=1, sender_is_bot=False)
         return dataclasses.replace(base, memory_space_id=space)
 
-    def system(self, space):
-        return self.rt.prompt_builder.build(self.msg(space))[0]['content']
+    def system(self, space, text='今天过得怎么样'):
+        return self.rt.prompt_builder.build(self.msg(space, text))[0]['content']
 
     def test_daily_chat_remembers_but_story_and_switch_do_not(self):
-        text = self.system('chat')
+        text = self.system('chat', '镜湖日落那天真好看')                       # 提到那段故事才带出来
         self.assertIn('【你们一起演过的故事', text)
         self.assertIn('镜湖日落', text)
-        self.assertNotIn('【你们一起演过的故事', self.system(self.space))
+        self.assertNotIn('【你们一起演过的故事', self.system(self.space, '镜湖日落那天真好看'))
+        self.assertNotIn('【你们一起演过的故事', self.system('chat', '今天天气不错'))   # 不提就不念摘要
         self.rt.config['story_recap_enabled'] = False
-        self.assertNotIn('【你们一起演过的故事', self.system('chat'))
+        self.assertNotIn('【你们一起演过的故事', self.system('chat', '镜湖日落那天真好看'))
 
     def test_recap_counts_as_material_so_anti_hallucination_clause_follows(self):
-        text = self.system('chat')
+        text = self.system('chat', '镜湖日落那天真好看')
         self.assertGreater(text.index('【资料使用纪律】'), text.index('【你们一起演过的故事'))
 
 

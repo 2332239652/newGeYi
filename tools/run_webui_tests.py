@@ -71,6 +71,11 @@ def _ensure_offline_requests_stub() -> None:
 
 
 def main():
+    # 可选参数：--pattern test_renderer*.py 只跑匹配的测试文件；不带参数 = 全量（默认入口，行为不变）。
+    pattern = 'test*.py'
+    args = sys.argv[1:]
+    if args[:1] == ['--pattern'] and len(args) >= 2:
+        pattern = args[1]
     _ensure_offline_requests_stub()
     root = Path(__file__).resolve().parents[1]
     scratch = Path(tempfile.mkdtemp(prefix='geyi_webui_tests_'))
@@ -84,7 +89,8 @@ def main():
     (scratch / 'config.json').write_text('{}', encoding='utf-8')
     sys.path.insert(0, str(root.parent))
     print('Isolated test state:', scratch, flush=True)
-    suite = unittest.defaultTestLoader.discover(str(root / 'tests'), top_level_dir=str(root.parent))
+    suite = unittest.defaultTestLoader.discover(
+        str(root / 'tests'), pattern=pattern, top_level_dir=str(root.parent))
     result = unittest.TextTestRunner(verbosity=1).run(suite)
     print('Temporary test state retained for diagnostics:', scratch)
     return 0 if result.wasSuccessful() else 1

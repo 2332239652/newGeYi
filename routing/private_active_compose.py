@@ -19,8 +19,9 @@ import random
 import re
 import time
 
+from ..context.private_role_prompt import role_for_chat
 from ..models import ModelRequest
-from ..presentation.renderer import audit_reply, sanitize_religion
+from ..presentation.renderer import audit_reply
 from ..relationship.stages import STAGE_NAMES, build_relation_block
 
 logger = logging.getLogger('newGeYi.private_active.compose')
@@ -205,8 +206,6 @@ def validate(text: str, stage: int, material: dict | None = None, seed_text: str
             return f'「{word}」对现在的关系来说太亲密了'
     if audit_reply(body):
         return '命中泄露审计（路径/密钥等）'
-    if sanitize_religion(body)[1]:
-        return '不要自称高位神职'
     if _BACKREF.search(plain):
         known = ' '.join(str(material.get(key) or '') for key in ('commitment', 'episode'))
         if not known.strip():
@@ -256,7 +255,7 @@ def build_messages(role_prompt: str, stage: int, seed_text: str, material: dict 
     ]
     if retry_note:
         task.append(f'【上一次写的不合格：{retry_note}。请重写。】')
-    system = '\n\n'.join([role_prompt.strip(), build_relation_block(stage), '\n'.join(task)])
+    system = '\n\n'.join([role_for_chat(role_prompt).strip(), build_relation_block(stage), '\n'.join(task)])
 
     lines = []
     for role, content in dialogue or ():

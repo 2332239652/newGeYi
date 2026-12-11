@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from ..models import IncomingMessage
 
+
 def _get_dice_core():
     """在消息事件时再导入骰娘，避免插件加载顺序导致永久识别失败。"""
     try:

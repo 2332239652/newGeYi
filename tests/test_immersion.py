@@ -190,9 +190,26 @@ class ImmersionCommandsTest(unittest.TestCase):
         self.assertEqual(current_space(self.store, group_message().session.as_text()), 'chat')
 
     def test_disabled_by_config(self):
+        self.run_cmd('沉浸模式开')
+        active = current_space(self.store, self.key)
         self.config['immersion_enabled'] = False
         self.assertIn('没有开放', self.run_cmd('沉浸模式开'))
+        self.assertIn('没有开放', self.run_cmd('新建剧情 另一段'))
+        self.assertEqual(current_space(self.store, self.key), active)
+        self.assertIn('已回到日常聊天', self.run_cmd('沉浸模式关'))
+        self.assertIn('没有开放', self.run_cmd('续接剧情 1'))
         self.assertFalse(imm.is_immersion(self.store, self.key))
+
+    def test_legacy_chapter_requires_an_explicit_resume(self):
+        legacy = new_story(self.store, self.key, '归档厨房')
+        pause_story(self.store, self.key)
+
+        self.assertIn('请选择', self.run_cmd('续接剧情'))
+        self.assertEqual(current_space(self.store, self.key), 'chat')
+        self.assertFalse(imm.is_immersion(self.store, self.key, legacy))
+        self.assertIn('已续接', self.run_cmd('续接剧情 1'))
+        self.assertEqual(current_space(self.store, self.key), legacy)
+        self.assertTrue(imm.is_immersion(self.store, self.key))
 
     def test_ordinary_chat_is_not_swallowed(self):
         for text in ('沉浸在游戏里', '我今天沉浸式学习', '设定角色这件事好难', '沉浸'):
@@ -393,23 +410,24 @@ class ImmersionPromptTest(_RuntimeCase):
             self.assertNotIn(needle, text)
         self.assertIn('对方用（动作）或旁白替你做决定', text)
 
-    def test_plain_story_keeps_story_mode_clause(self):
+    def test_plain_story_has_no_extra_length_clause(self):
+        # 剧情篇章归沉浸以后，没挂设定卡的旧篇章只放宽世界书条目，不再追加「篇幅可以舒展」之类
         space = new_story(self.rt.store, self.session, '普通篇章')
         text = self.system(private_message('面包', uid=self.uid, space=space))
-        self.assertIn('【剧情探索模式', text)
         self.assertNotIn('【沉浸剧情', text)
+        self.assertNotIn('【剧情探索模式', text)                  # 2026-11-27 起不再有任何加长提示
 
     def test_group_never_gets_immersion(self):
         space = self.immersion_space()
         msg = dataclasses.replace(group_message('面包'), memory_space_id=space)
         self.assertNotIn('【沉浸剧情', self.system(msg))
 
-    def test_switch_off_falls_back_to_plain_story(self):
+    def test_switch_off_falls_back_to_plain_chat(self):
         space = self.immersion_space()
         self.rt.config['immersion_enabled'] = False
         text = self.system(private_message('面包', uid=self.uid, space=space))
-        self.assertNotIn('【沉浸剧情', text)
-        self.assertIn('【剧情探索模式', text)
+        self.assertNotIn('【沉浸剧情', text)                      # 关掉就整段不注入
+        self.assertNotIn('【剧情探索模式', text)
 
     def test_card_text_cannot_forge_a_speaker(self):
         space = self.immersion_space()

@@ -20,6 +20,7 @@ import random
 import secrets
 import threading
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from ..config import get_state_dir
 from ..imagegen import client as nai
 from ..imagegen import portraits, prompt_writer, quota
 from ..imagegen.situation import Situation
+from ..imagegen.styles import STYLE_PRESETS
 from ..presentation.renderer import SEND_AT, SEND_IMAGE, escape_message_text
 from . import sponsors
 
@@ -71,21 +73,6 @@ def is_selfie(request_text: str) -> bool:
     """没指定具体画面的「自拍」：有上下文就顺着她此刻在做的事画，没有就画简单的房间自拍占位。"""
     request_text = str(request_text or '')
     return request_text == SELFIE_REQUEST or '自拍' in request_text
-
-
-def parse_command(text: str):
-    """识别生图指令：返回 `('draw', 画面描述)` / `('quota', '')`，不是生图指令返回 None。"""
-    text = str(text or '').strip()
-    if text in ('歌伊画图额度', '歌伊生图额度', '生图额度', '画图额度（歌伊）'):
-        return 'quota', ''
-    if text in ('歌伊自拍', '歌伊拍照', '歌伊来张自拍', '歌伊发张自拍', '歌伊自拍照'):
-        return 'draw', SELFIE_REQUEST
-    for prefix in ('歌伊画图', '歌伊画', '歌伊生图', '歌伊来张图', '歌伊发张图', '歌伊拍张照'):
-        if text == prefix:
-            return 'draw', SELFIE_REQUEST
-        if text.startswith(prefix) and text[len(prefix)] in ' 　:：，,':
-            return 'draw', text[len(prefix):].lstrip(' 　:：，,').strip() or SELFIE_REQUEST
-    return None
 
 
 class ImageService:
@@ -136,13 +123,13 @@ class ImageService:
     # ---------------- 用户主动：命令入口 ----------------
     def quota_text(self, msg) -> str:
         uid = str(msg.sender_id)
-        limit = quota.daily_limit(self.cfg, uid, self._is_master(msg))
+        limit = quota.weekly_limit(self.cfg, uid, self._is_master(msg))
         if limit is None:
-            return f'你是骰主，拍照不限次数～（今天已拍 {quota.used_today(self.r.store, uid)} 张）'
+            return f'你是骰主，拍照不限次数～（本周已拍 {quota.used_this_week(self.r.store, uid)} 张）'
         if limit <= 0:
             return self._not_sponsor_text()
-        used = quota.used_today(self.r.store, uid)
-        return f'今天的拍照额度：{used}/{limit} 张（{sponsors.tier_name(self.cfg, uid)}）。用「歌伊自拍」或「歌伊画图 想看的画面」。'
+        used = quota.used_this_week(self.r.store, uid)
+        return f'本周的拍照额度：{used}/{limit} 张（{sponsors.tier_name(self.cfg, uid)}）。用「歌伊自拍」或「歌伊画图 想看的画面」。'
 
     @staticmethod
     def _not_sponsor_text() -> str:
@@ -162,10 +149,18 @@ class ImageService:
         if not is_master and self._asleep():
             return '歌伊睡着啦……明天再来找她画吧～'
         uid = str(msg.sender_id)
-        limit = quota.daily_limit(self.cfg, uid, is_master)
+        limit = quota.weekly_limit(self.cfg, uid, is_master)
         if limit == 0:
             return self._not_sponsor_text()
-        request_text = ' '.join(str(request_text or '').split())[:MAX_REQUEST_CHARS] or SELFIE_REQUEST
+        request_text = ' '.join(str(request_text or '').split())
+        head, _, scene = request_text.partition(' ')
+        style = ''
+        if head.isdecimal() and (len(head) == 1 or not scene):
+            style = unicodedata.normalize('NFKC', head)
+            if style not in STYLE_PRESETS:
+                return '画风编号请选择 1、2 或 3。'
+            request_text = scene
+        request_text = request_text[:MAX_REQUEST_CHARS] or SELFIE_REQUEST
         now = time.time()
         with self._lock:
             if uid in self._busy:
@@ -176,19 +171,19 @@ class ImageService:
             if self._pending >= int(self._num('image_max_pending', 6)):
                 return '现在排队的人有点多，等一会儿再来找我吧～'
             if not quota.reserve(self.r.store, uid, limit, now):
-                return f'今天的次数用完啦（每天 {limit} 张），明天再来～'
+                return f'这周的次数用完啦（每周 {limit} 张），下周一再来～'
             self._busy.add(uid)
             self._pending += 1
             self._last_at[uid] = now
         job = {'msg': msg, 'uid': uid, 'request': request_text, 'mode': 'user', 'now': now, 'master': is_master,
-               'selfie': is_selfie(request_text)}
+               'selfie': is_selfie(request_text), 'style': style}
         try:
             self._pool().submit(self._run, job)
         except Exception:  # noqa: BLE001
             logger.exception('生图任务提交失败')
             self._finish(job, refund=True)
             return '好像出了点小状况，次数没扣，稍后再试～'
-        left = '' if limit is None else f'（今天还剩 {max(0, limit - quota.used_today(self.r.store, uid))} 张）'
+        left = '' if limit is None else f'（这周还剩 {max(0, limit - quota.used_this_week(self.r.store, uid))} 张）'
         ack = random.choice(ACK_SELFIE if job['selfie'] else ACK_SCENE)
         return f'{ack}（大概要等半分钟）{left}'
 
@@ -357,8 +352,18 @@ class ImageService:
             logger.info('生图：婉拒 | …%s | 阶段=%s | %s', job['uid'][-4:], sit.stage, plan.decline_reason[:40])
             self._say(job, plan.decline_reason or '这个……不太好意思画啦。')
             return False
-        req = prompt_writer.assemble(plan, artist=str(self.cfg.get('image_artist') or '').strip() or prompt_writer.DEFAULT_ARTIST)
-        req.reference = portraits.load_portrait(plan.outfit_ref)
+        artist = STYLE_PRESETS.get(job.get('style')) or str(self.cfg.get('image_artist') or '').strip()
+        req = prompt_writer.assemble(plan, artist=artist or prompt_writer.DEFAULT_ARTIST)
+        req.model = nai.normalize_model(self.cfg.get('image_gen_model', 'nai-diffusion-5-full'))
+        strength = 1.0 if req.model == nai.MODEL_V45_FULL else nai.MAX_V5_REFERENCE_STRENGTH
+        refs = [{'image': portraits.load_portrait(plan.outfit_ref), 'type': 'character', 'strength': strength}]
+        style = portraits.load_optional_reference(self.cfg.get('image_style_reference', ''))
+        if style:
+            refs.append({'image': style, 'type': 'style', 'strength': 1.0})
+        outfit = portraits.load_optional_reference(self.cfg.get('image_outfit_reference', ''))
+        if outfit and not plan.outfit_note:
+            refs.append({'image': outfit, 'type': 'outfit', 'strength': 1.0})
+        req.references = refs
         started = time.time()
         try:
             result = self._client().generate(req)

@@ -49,6 +49,10 @@ class IncomingMessage:
     narrator_mode: str = ''
     # 入口接收时刻，用来区分排队的旧消息与对已发送回复的后续回应。
     received_at: float = 0.0
+    # 「剧情探索」开关（世界书增量）在入口处冻结的值。None = 没冻结过，
+    # 各消费方按会话现读；整轮（含重试、排队）都用这一个值，免得中途开关变了
+    # 导致这一轮既按剧情算又按日常算。
+    story_mode_enabled: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +62,9 @@ class ModelRequest:
     temperature: float = 0.7
     max_tokens: int = 500
     request_id: str = ''
+    # 调用方附加的小体积观测信封（数值/枚举），随本次 api_calls 落库；
+    # 只允许扁平字典，正文与嵌套结构会被 providers/usage_probe.safe_observations 整份丢弃。
+    observations: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +82,11 @@ class ModelResult:
     latency_ms: int = 0
     error_code: str = ''
     error_message: str = ''
+    # 本次调用的关联 ID（由 ModelRequest.request_id 传播）。成功投递时写进 turns.metadata，
+    # 让「一次回复」和「一次 api_calls 记录」能对上号；留空表示调用方没给。
+    request_id: str = ''
+    # 采集层观测载荷（providers/usage_probe.describe 的产物），只给落库用，业务逻辑不许读。
+    usage_obs: dict | None = field(default=None, compare=False, hash=False, repr=False)
 
 
 @dataclass(frozen=True)

@@ -12,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from newGeYi.context.live_context import LiveContextStore
+from newGeYi.memory import immersion as imm
 from newGeYi.memory.spaces import current_space, new_story, pause_story, resume_story
 from newGeYi.models import IncomingMessage, ModelResult, SessionKey
 from newGeYi.runtime.app import Runtime
@@ -83,10 +84,11 @@ class EpisodeRuntimeTest(unittest.TestCase):
         self.calls.append(kwargs)
         return ModelResult(ok=True, text='好，明天陪你再烤一炉。', model='fake')
 
-    def message(self, text='我们一起烤面包', seq=1):
+    def message(self, text='我们一起烤面包', seq=1, session=None):
+        session = session or self.session
         return IncomingMessage(
-            session=self.session, message_id=f'm{seq}', sender_id='alice', sender_name='相同昵称',
-            text=text, raw_text=text, is_group=self.session.session_type == 'group', mentioned_bot=True,
+            session=session, message_id=f'm{seq}', sender_id='alice', sender_name='相同昵称',
+            text=text, raw_text=text, is_group=session.session_type == 'group', mentioned_bot=True,
             event=types.SimpleNamespace(send=lambda *a: self.sent.append(a)), proc=None, arrival_seq=seq,
         )
 
@@ -162,6 +164,7 @@ class EpisodeRuntimeTest(unittest.TestCase):
     def test_pause_resume_same_story_invalidates_old_generation(self):
         key = self.session.as_text()
         space = new_story(self.store, key, '同名章')
+        imm.create_card(self.store, key, space)     # 只有带卡的才算真篇章，续接才认得出来
         msg = self.frozen()
         pause_story(self.store, key)
         resume_story(self.store, key)
@@ -193,23 +196,31 @@ class EpisodeRuntimeTest(unittest.TestCase):
         self.assertEqual(self.store.recent_turns(self.session.as_text()), [])
         self.assertEqual(self.rt.live_context.snapshot(self.session.as_text(), 10), [])
 
+    def immersion_session(self):
+        """私聊 + 带设定卡的沉浸篇章：2026-11-27 起只有这种篇章算「真篇章」，普通篇章会被归位回日常。"""
+        session = SessionKey('testbot', 'qq', 'onebot', 'private', '', '100')
+        space = new_story(self.store, session.as_text(), '第一章')
+        imm.create_card(self.store, session.as_text(), space)
+        return session, space
+
     def test_legacy_message_without_frozen_fields_uses_current_story(self):
-        space = new_story(self.store, self.session.as_text(), '第一章')
-        self.rt.process_job(self.message(), 'passive')
+        session, space = self.immersion_session()
+        self.rt.process_job(self.message(session=session), 'passive')
         self.assertEqual(len(self.sent), 1)
         self.assertEqual(self.buffers[0][2]['space_id'], space)
 
     def test_voice_callback_keeps_source_space_without_extra_curator_evidence(self):
-        space = new_story(self.store, self.session.as_text(), '第一章')
+        session, space = self.immersion_session()
+        key = session.as_text()
         self.rt.renderer.render = lambda text, msg: types.SimpleNamespace(
             text='明天再来', rest_reason='', voice_payload=('happy', 'また明日'),
         )
-        self.rt.process_job(self.frozen(), 'passive')
+        self.rt.process_job(self.frozen(session=session), 'passive')
         self.assertEqual(len(self.buffers), 1)
-        pause_story(self.store, self.session.as_text())
-        self.voices[0]['on_success'](self.session.as_text(), 'happy', 'また明日')
+        pause_story(self.store, key)
+        self.voices[0]['on_success'](key, 'happy', 'また明日')
         self.assertEqual(len(self.buffers), 1)
-        turns = self.store.recent_turns(self.session.as_text())
+        turns = self.store.recent_turns(key)
         self.assertEqual(turns[-1]['metadata']['space_id'], space)
         self.assertTrue(turns[-1]['content'].startswith('[VOICE:'))
 

@@ -41,7 +41,7 @@ def event(session=SESSION, bot_id='90001'):
 
 class ActionBoundaryTest(unittest.TestCase):
     def renderer(self, **config):
-        return Renderer({'reply_audit_enabled': False, 'religion_guard_enabled': False, **config})
+        return Renderer({'reply_audit_enabled': False, **config})
 
     def assert_actions(self, text, expected=()):
         self.assertEqual(re.findall(r'\[(?:CQ|OP):[^\]]*\]', text), list(expected))

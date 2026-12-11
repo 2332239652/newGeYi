@@ -30,8 +30,27 @@ def png_bytes(size=(64, 96), color=(200, 30, 30)):
 
 
 class PortraitTest(unittest.TestCase):
-    def test_three_portraits_exist_and_load(self):
-        self.assertEqual(('standard', 'travel', 'ceremony'), portraits.portrait_keys())
+    def test_optional_reference_requires_file_inside_portrait_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = os.path.join(folder, 'portraits')
+            os.makedirs(root)
+            image = os.path.join(root, 'style.png')
+            with open(image, 'wb') as stream:
+                stream.write(b'fixture-image')
+            old = portraits.PORTRAIT_DIR
+            portraits.PORTRAIT_DIR = __import__('pathlib').Path(root)
+            try:
+                self.assertEqual(b'fixture-image', portraits.load_optional_reference('style.png'))
+                self.assertIsNone(portraits.load_optional_reference(''))
+                with self.assertRaises(FileNotFoundError):
+                    portraits.load_optional_reference('../outside.png')
+                with self.assertRaises(FileNotFoundError):
+                    portraits.load_optional_reference('missing.png')
+            finally:
+                portraits.PORTRAIT_DIR = old
+
+    def test_four_portraits_exist_and_load(self):
+        self.assertEqual(('standard', 'travel', 'ceremony', 'casual'), portraits.portrait_keys())
         for key in portraits.portrait_keys():
             data = portraits.load_portrait(key)
             self.assertGreater(len(data), 50_000, key)
@@ -48,6 +67,12 @@ class PortraitTest(unittest.TestCase):
 
 
 class ClientBodyTest(unittest.TestCase):
+    def test_normalize_model_defaults_to_v5_full_and_accepts_supported_models(self):
+        self.assertEqual(nai.MODEL_V5_FULL, nai.normalize_model(''))
+        for model in nai.MODELS:
+            self.assertEqual(model, nai.normalize_model(model.upper()))
+        self.assertEqual(nai.MODEL_V5_FULL, nai.normalize_model('unknown-model'))
+
     def test_pad_reference_canvas_sizes(self):
         from PIL import Image
         for size, canvas in (((100, 200), (1024, 1536)), ((200, 100), (1536, 1024)), ((100, 100), (1472, 1472))):
@@ -69,20 +94,41 @@ class ClientBodyTest(unittest.TestCase):
 
     def test_body_without_reference(self):
         body = nai.build_body(nai.ImageRequest(prompt='1girl', negative='bad', width=832, height=1216), 7)
-        self.assertEqual(('1girl', 'nai-diffusion-4-5-full', 'generate'), (body['input'], body['model'], body['action']))
+        self.assertEqual(('1girl', 'nai-diffusion-5-full', 'generate'), (body['input'], body['model'], body['action']))
         params = body['parameters']
         self.assertEqual((832, 1216, 7, 'bad', False), (params['width'], params['height'], params['seed'], params['uc'],
                                                           params['qualityToggle']))
         self.assertNotIn('director_reference_images', params)
 
-    def test_body_with_precise_reference(self):
-        req = nai.ImageRequest(prompt='p', reference=png_bytes(), ref_strength=1.0, ref_fidelity=0.8)
+    def test_body_with_v5_combined_character_style_and_outfit_references(self):
+        for model in (nai.MODEL_V5_FULL, nai.MODEL_V5_CURATED):
+            with self.subTest(model=model):
+                req = nai.ImageRequest(prompt='p', model=model, references=[
+                    {'image': png_bytes(), 'type': 'character', 'strength': 1.0},
+                    {'image': png_bytes(), 'type': 'style', 'strength': 2.5},
+                    {'image': png_bytes(), 'type': 'outfit', 'strength': 5},
+                ])
+                params = nai.build_body(req, 1)['parameters']
+                self.assertEqual(3, len(params['director_reference_images']))
+                self.assertEqual(['character', 'style', 'costume'], [
+                    item['caption']['base_caption'] for item in params['director_reference_descriptions']])
+                self.assertEqual([1.0, 2.5, 5.0], params['director_reference_strength_values'])
+                self.assertEqual([0.0, 0.0, 0.0], params['director_reference_secondary_strength_values'])
+                self.assertEqual([1, 1, 1], params['director_reference_information_extracted'])
+
+    def test_body_with_v5_reference_strength_is_clamped(self):
+        req = nai.ImageRequest(prompt='p', references=[{'image': png_bytes(), 'type': 'style', 'strength': 9}])
         params = nai.build_body(req, 1)['parameters']
-        self.assertEqual(1, len(params['director_reference_images']))
+        self.assertEqual([5.0], params['director_reference_strength_values'])
+        self.assertEqual([0.0], params['director_reference_secondary_strength_values'])
+
+    def test_body_with_v45_precise_reference_keeps_legacy_fidelity(self):
+        req = nai.ImageRequest(prompt='p', model=nai.MODEL_V45_FULL, reference=png_bytes(),
+                               ref_strength=1.0, ref_fidelity=0.8)
+        params = nai.build_body(req, 1)['parameters']
         self.assertEqual([1.0], params['director_reference_strength_values'])
-        self.assertEqual([0.2], params['director_reference_secondary_strength_values'])   # 保真度 = 1 - 次级强度
+        self.assertEqual([0.2], params['director_reference_secondary_strength_values'])
         self.assertEqual('character', params['director_reference_descriptions'][0]['caption']['base_caption'])
-        self.assertEqual([1], params['director_reference_information_extracted'])
 
     def test_invalid_ref_type_falls_back(self):
         req = nai.ImageRequest(prompt='p', reference=png_bytes(), ref_type='weird')
@@ -242,45 +288,30 @@ class AssembleTest(unittest.TestCase):
     def test_assemble_order_and_guards(self):
         req = pw.assemble(plan_of(outfit_note='white nightgown', rating='sensitive', negative='text, hat',
                                   prompt='1girl, solo, upper body, window'))
-        parts = req.prompt.split(', ')
-        self.assertTrue(req.prompt.startswith(pw.DEFAULT_ARTIST.split(',')[0]))
-        self.assertLess(parts.index('rating:sensitive'), parts.index('1girl'))
-        self.assertEqual(1, req.prompt.count('1girl'))
-        self.assertLess(req.prompt.index('1girl'), req.prompt.index('white nightgown'))
-        self.assertLess(req.prompt.index('white nightgown'), req.prompt.index('upper body'))
-        self.assertIn('explicit', req.negative)
+        expected = f'{pw.DEFAULT_ARTIST}, rating:sensitive, white nightgown, upper body, window'
+        self.assertEqual(expected, req.prompt)
+        self.assertNotIn('explicit', req.negative)
         self.assertIn('text', req.negative)
         self.assertEqual((832, 1216), (req.width, req.height))
 
     def test_general_negative_and_shapes(self):
         req = pw.assemble(plan_of(shape='landscape'))
         self.assertEqual((1216, 832), (req.width, req.height))
-        self.assertTrue(req.negative.startswith('nsfw, nude, nipples'))
+        self.assertEqual(pw.DEFAULT_UC, req.negative)
         self.assertNotIn('genitalia', req.negative)
         self.assertIn('rating:general', req.prompt)
 
-    def test_anchors_per_portrait_and_dropped_when_outfit_changes(self):
-        std = pw.assemble(plan_of(outfit_ref='standard')).prompt
-        for needle in ('1.2::blue hair::', 'green eyes', 'white veil', 'gold cross'):
-            self.assertIn(needle, std)
-        travel = pw.assemble(plan_of(outfit_ref='travel')).prompt
-        self.assertIn('white long coat', travel)
-        self.assertNotIn('white veil', travel)
-        gown = pw.assemble(plan_of(outfit_ref='standard', outfit_note='white nightgown', rating='sensitive')).prompt
-        self.assertIn('1.2::blue hair::', gown)          # 发色瞳色始终保留
-        self.assertNotIn('white veil', gown)             # 换了衣服就不再锚旧服装
-        self.assertNotIn('gold cross', gown)
-
-    def test_drift_negatives_always_present(self):
+    def test_portraits_do_not_add_character_attributes_to_the_request(self):
+        scene = 'upper body, holding a cup by the window'
         for ref in portraits.portrait_keys():
-            negative = pw.assemble(plan_of(outfit_ref=ref)).negative
-            self.assertIn('pointy ears', negative)
-            self.assertIn('beret', negative)
+            req = pw.assemble(plan_of(outfit_ref=ref, prompt=scene))
+            self.assertEqual(f'{pw.DEFAULT_ARTIST}, rating:general, {scene}', req.prompt)
+            self.assertEqual(pw.DEFAULT_UC, req.negative)
 
     def test_negative_extras_capped_at_five_and_deduped(self):
-        req = pw.assemble(plan_of(negative='a, b, c, d, e, f, g, nsfw'))
+        req = pw.assemble(plan_of(negative='a, a, b, c, d, f'))
         self.assertNotIn('f,', req.negative)
-        self.assertEqual(1, req.negative.split(', ').count('nsfw'))
+        self.assertEqual(1, req.negative.split(', ').count('a'))
 
 
 class FakeGateway:
@@ -297,6 +328,11 @@ class FakeGateway:
 
 class WriterTest(unittest.TestCase):
     sit = Situation(stage=3, mood='开心', label='t')
+
+    def test_director_prompt_has_no_safety_policy_section(self):
+        system = pw.build_messages(self.sit)[0]['content']
+        for guard in ('关系阶段', '未成年向', '内衣款', '不允许'):
+            self.assertNotIn(guard, system)
 
     def test_success_uses_image_prompt_kind(self):
         gw = FakeGateway([json.dumps(GOOD)])

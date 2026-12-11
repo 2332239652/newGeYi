@@ -22,6 +22,7 @@ CONFIG = {
     'active_shadow': True, 'memory_curator_enabled': True,
     'image_enabled': True, 'voice_enabled': True, 'private_enabled': True,
     'sponsor_tier1_ids': ['111'], 'sponsor_tier2_ids': [],
+    'card_image_enabled': False,        # 本文件测的是菜单**文字**；图片版见 test_cards.py
 }
 
 
@@ -87,7 +88,7 @@ class MenuSplitTest(unittest.TestCase):
     # 私聊专用的玩法（2026-11-21 起整体挪进「歌伊私聊菜单」）
     PRIVATE_ONLY = ('关系', '今日额度', '群聊记忆开', '剧情篇章', '新建剧情', '续接剧情', '重开剧情', '剧情回顾',
                     '删除回顾', '沉浸模式开', '沉浸状态', '设定角色', '旁白', '撤回旁白', '剧情摘要',
-                    '允许主动私聊', '关闭主动私聊', '主动私聊状态', '暂时安静', '恢复陪聊', '陪聊状态', '陪聊模式')
+                    '主动私聊开/关', '主动私聊状态', '暂时安静', '恢复陪聊', '陪聊状态', '陪聊模式')
 
     def test_public_menu_has_no_private_only_commands(self):
         text = self._router()._cmd_menu(None)
@@ -122,12 +123,16 @@ class MenuSplitTest(unittest.TestCase):
         self.assertNotIn('旁白', reply)                                    # 群里不展开私聊玩法
 
     def test_every_private_command_in_the_menu_is_actually_handled(self):
-        """菜单里写的指令不能是死的：私聊菜单列出的每个命令名，路由里都得有对应分支。"""
-        import inspect
-        source = inspect.getsource(CommandRouter)
+        """菜单里写的指令不能是死的：私聊菜单列出的每个命令名，都能被指令登记表真的匹配到。
+
+        2026-11 起菜单由登记表生成，这个保证是结构性的（见 test_command_registry）；
+        这里仍按名字抽查一遍，防止有人又把菜单改回手写。
+        """
+        from newGeYi.routing.commands import REGISTRY
         for word in ('剧情篇章', '新建剧情', '续接剧情', '重开剧情', '剧情回顾', '删除回顾', '沉浸模式开',
-                     '设定角色', '撤回旁白', '剧情摘要', '允许主动私聊', '暂时安静', '陪聊模式', '今日额度'):
-            self.assertIn(word, source, '菜单里写了但路由里没有：%s' % word)
+                     '设定角色', '撤回旁白', '剧情摘要', '主动私聊开', '暂时安静', '陪聊模式', '今日额度'):
+            hit = REGISTRY.match(word, is_group=False)
+            self.assertIsNotNone(hit, '菜单里写了但指令表里匹配不到：%s' % word)
 
     def test_public_menu_has_no_admin_commands(self):
         text = self._router()._cmd_menu(None)

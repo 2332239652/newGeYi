@@ -43,6 +43,28 @@ class RouteIsolationTest(unittest.TestCase):
         self.assertTrue(result.ok, result.error_message)
         self.assertEqual(['front'], attempted)
 
+    def test_image_prompt_uses_configured_background_order_with_legacy_channel_kinds(self):
+        gw = RoutingLLMGateway(FakeStore(), {
+            'providers': [provider('front', ['chat', 'image_prompt'], 1),
+                          provider('memory', ['memory_curate'], 2),
+                          provider('scenes', ['scene'], 3)],
+            'background_provider_order': ['scenes', 'memory'],
+        })
+        attempted = []
+
+        def attempt(provider_obj, _state, _req, kind, _session, **_kwargs):
+            attempted.append((provider_obj.name, kind))
+            if provider_obj.name == 'scenes':
+                return ModelResult(ok=False, error_code='http_500')
+            return ModelResult(ok=True, text='ok', model=provider_obj.model)
+
+        gw.foreground._call_provider = attempt
+        gw.background._call_provider = attempt
+        result = gw.chat(ModelRequest(messages=[], model='ignored'), kind='image_prompt')
+        self.assertTrue(result.ok, result.error_message)
+        self.assertEqual([('scenes', 'image_prompt'), ('memory', 'image_prompt')], attempted)
+        self.assertEqual(['front'], gw.foreground.provider_names())
+
     def test_explicit_background_order_overrides_legacy_pins_and_current(self):
         cfg = {
             'providers': [

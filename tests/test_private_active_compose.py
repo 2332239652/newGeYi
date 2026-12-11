@@ -128,9 +128,13 @@ class ValidateTest(unittest.TestCase):
         self.assertIn('编造对方', self.check('你上次也是这样呢。'))
         self.assertEqual('', self.check('要是你在的话，肯定能帮我一起审问它。'))
 
-    def test_audit_and_religion(self):
+    def test_audit_still_blocks_leaks(self):
         self.assertIn('泄露', self.check('文件在 C:\\Users\\admin 里。'))
-        self.assertIn('神职', self.check('本大主教今天心情不错。'))
+
+    def test_religious_title_no_longer_rejected(self):
+        """普通角色扮演文本不该被本地校验拒绝。"""
+        self.assertEqual('', self.check('本大主教今天心情不错。'))
+        self.assertEqual('', self.check('大主教大人，今晚赏我块蛋糕吧。'))
 
     def test_backreference_needs_material(self):
         self.assertIn('编造', self.check('上次你说过要陪我去镇口。'))

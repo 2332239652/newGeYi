@@ -446,12 +446,76 @@ class SoftHoldTest(unittest.TestCase):
 
 
 class ToleranceTest(unittest.TestCase):
-    """链路抖动容忍：探测把 429 当活着、连接抖动重试一次、刚成功过的超时不计故障。"""
+    """限流快速切路由、探测与聊天口径一致，并容忍瞬时连接抖动。"""
 
     def test_probe_treats_429_as_alive(self):
         gw, store, session, notes = build(status=429)
         provider = gw._pairs[0][0]
         self.assertTrue(gw._probe_provider(provider), '被限流说明渠道是通的，不该判死')
+
+    def test_chat_falls_through_429_without_marking_provider_unhealthy(self):
+        gw, store, session, notes = build()
+
+        def post(url, headers=None, json=None, timeout=None):
+            session.posts.append(((json or {}).get('model'), url))
+            if 'x1/' in url:
+                return FakeResp(429)
+            resp = FakeResp(200)
+            resp.json = lambda: {
+                'choices': [{'message': {'content': 'ok'}}],
+                'usage': {'prompt_tokens': 1, 'completion_tokens': 1},
+            }
+            return resp
+
+        session.post = post  # type: ignore[assignment]
+        result = ask(gw)
+
+        self.assertTrue(result.ok)
+        self.assertEqual([model for model, _url in session.posts], ['m1', 'm2'])
+        states = {provider.name: state for provider, state in gw._pairs}
+        self.assertTrue(states['p1'].healthy)
+        self.assertEqual(states['p1'].fail_count, 0)
+        self.assertEqual(notes, [])
+        self.assertEqual(gw._hold_name, '')
+
+    def test_all_429_do_not_trip_failover_or_repeat_limited_providers(self):
+        gw, store, session, notes = build(status=429)
+        result = ask(gw)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.error_code, 'http_429')
+        self.assertEqual([model for model, _url in session.posts], ['m1', 'm2', 'm3', 'm4', 'm5'])
+        self.assertTrue(all(state.healthy for _provider, state in gw._pairs))
+        self.assertTrue(all(state.fail_count == 0 for _provider, state in gw._pairs))
+        self.assertEqual(gw._hold_name, '')
+        self.assertEqual(notes, [])
+
+    def test_probe_uses_realistic_max_tokens_and_configured_timeout(self):
+        """探测不能再写死 max_tokens=1：带思考预算的渠道会直接 400，渠道永远恢复不了。"""
+        gw, store, session, notes = build()
+        seen = []
+
+        def post(url, headers=None, json=None, timeout=None):
+            seen.append((json or {}, timeout))
+            return FakeResp(200)
+
+        session.post = post  # type: ignore[assignment]
+        self.assertTrue(gw._probe_provider(gw._pairs[0][0]))
+        body, timeout = seen[-1]
+        self.assertEqual(body.get('max_tokens'), 1024)
+        self.assertEqual(timeout, 1)  # 来自 build() 的 probe_timeout_seconds
+
+    def test_probe_max_tokens_is_configurable(self):
+        gw, store, session, notes = build(probe_max_tokens=2048)
+        seen = []
+
+        def post(url, headers=None, json=None, timeout=None):
+            seen.append(json or {})
+            return FakeResp(200)
+
+        session.post = post  # type: ignore[assignment]
+        self.assertTrue(gw._probe_provider(gw._pairs[0][0]))
+        self.assertEqual(seen[-1].get('max_tokens'), 2048)
 
     def test_probe_retries_connection_error_once(self):
         import requests

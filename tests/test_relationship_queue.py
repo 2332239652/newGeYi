@@ -9,7 +9,7 @@ os.environ.setdefault('GEYI_DATA_DIR', tempfile.mkdtemp(prefix='geyi_relation_im
 from newGeYi.models import IncomingMessage, SessionKey
 from newGeYi.relationship.service import RelationshipService
 from newGeYi.storage.database import SQLiteStore
-from newGeYi.tests.test_batch2_voice import HeldExecutor
+from newGeYi.tests.test_voice_queue import HeldExecutor
 
 VERDICT = {'delta': 1, 'tag': 'care', 'advance_level': 0, 'note': '', 'mood': ''}
 

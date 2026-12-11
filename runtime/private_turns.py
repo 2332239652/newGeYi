@@ -50,6 +50,7 @@ def _append_message(messages: list[IncomingMessage]) -> IncomingMessage:
         sender_is_bot=latest.sender_is_bot, memory_space_id=latest.memory_space_id,
         space_generation=latest.space_generation, memory_record_id=latest.memory_record_id,
         history_pre_recorded=True, coalesced_messages=tuple(messages),
+        story_mode_enabled=latest.story_mode_enabled,
     )
 
 

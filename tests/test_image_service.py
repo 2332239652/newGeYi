@@ -1,5 +1,5 @@
 # -*- encoding: utf-8 -*-
-"""歌伊生图服务：指令识别、额度（赞助档位/每日/主动不计）、请求检查、任务流程（成功/婉拒/失败退回）、主动配图、接入主动私聊与菜单。离线。"""
+"""歌伊生图服务：指令识别、额度（赞助档位/每周/主动不计）、请求检查、任务流程（成功/婉拒/失败退回）、主动配图、接入主动私聊与菜单。离线。"""
 
 import copy
 import io
@@ -20,7 +20,7 @@ from newGeYi.imagegen import portraits, prompt_writer, quota  # noqa: E402
 import newGeYi.tests._portrait_fixture  # noqa: E402,F401  开源仓库没有立绘时生成临时立绘
 from newGeYi.models import IncomingMessage, ModelResult, SessionKey  # noqa: E402
 from newGeYi.runtime import image_service as svc  # noqa: E402
-from newGeYi.runtime.image_service import ImageService, parse_command, resolve_token  # noqa: E402
+from newGeYi.runtime.image_service import ImageService, resolve_token  # noqa: E402
 
 UID = '1000000002'
 MASTER = '1364901114'
@@ -130,6 +130,12 @@ def make_msg(uid=UID, group=False, event=object()):
                            is_group=group, mentioned_bot=False, event=event, proc=None)
 
 
+def say(text, **kw):
+    """带指令文字的消息（make_msg 的 text 是空的）。"""
+    msg = make_msg(**kw)
+    return type(msg)(**{**msg.__dict__, 'text': text, 'raw_text': text})
+
+
 def make_service(runtime=None, sync=True, client=None, **cfg):
     runtime = runtime or FakeRuntime(**cfg)
     client = client or FakeClient()
@@ -138,20 +144,29 @@ def make_service(runtime=None, sync=True, client=None, **cfg):
 
 
 class ParseCommandTest(unittest.TestCase):
+    def setUp(self):
+        from newGeYi.routing.command_registry import Registry
+        from newGeYi.routing.command_table import COMMANDS
+
+        self.registry = Registry(COMMANDS)
+
     def test_selfie_and_draw(self):
-        for text in ('歌伊自拍', '歌伊拍照', '歌伊画图', '歌伊画', '歌伊来张图'):
-            self.assertEqual('draw', parse_command(text)[0], text)
-        self.assertEqual(('draw', '在花园里看书'), parse_command('歌伊画图 在花园里看书'))
-        self.assertEqual(('draw', '在花园里看书'), parse_command('歌伊画：在花园里看书'))
-        self.assertEqual(('draw', '穿睡裙'), parse_command('歌伊画，穿睡裙'))
+        for text in ('歌伊自拍', '歌伊拍照'):
+            self.assertEqual('image.selfie', self.registry.match(text, is_group=False).command.id, text)
+        for text in ('歌伊画图', '歌伊画', '歌伊来张图'):
+            self.assertEqual('image.draw', self.registry.match(text, is_group=False).command.id, text)
+        for text in ('歌伊画图 在花园里看书', '歌伊画：在花园里看书', '歌伊画，在花园里看书'):
+            hit = self.registry.match(text, is_group=False)
+            self.assertEqual(('image.draw', '在花园里看书'), (hit.command.id, hit.arg), text)
 
     def test_quota(self):
         for text in ('歌伊画图额度', '歌伊生图额度', '生图额度'):
-            self.assertEqual(('quota', ''), parse_command(text))
+            hit = self.registry.match(text, is_group=False)
+            self.assertEqual(('image.quota', ''), (hit.command.id, hit.arg))
 
     def test_normal_chat_is_not_a_command(self):
         for text in ('歌伊画画好看吗', '歌伊你好', '歌伊自拍好看吗', '画图 1girl', '', '歌伊画得真好', '今天歌伊画了什么'):
-            self.assertIsNone(parse_command(text), text)
+            self.assertIsNone(self.registry.match(text, is_group=False), text)
 
 
 class QuotaTest(unittest.TestCase):
@@ -162,44 +177,54 @@ class QuotaTest(unittest.TestCase):
 
     def test_limits_by_tier(self):
         cfg = self.cfg()
-        self.assertEqual(3, quota.daily_limit(cfg, '1'))
-        self.assertEqual(5, quota.daily_limit(cfg, '2'))
-        self.assertEqual(0, quota.daily_limit(cfg, '3'))
-        self.assertIsNone(quota.daily_limit(cfg, '3', is_master=True))
+        self.assertEqual(40, quota.weekly_limit(cfg, '1'))
+        self.assertEqual(40, quota.weekly_limit(cfg, '2'))
+        self.assertEqual(0, quota.weekly_limit(cfg, '3'))
+        self.assertIsNone(quota.weekly_limit(cfg, '3', is_master=True))
 
     def test_limits_follow_config_and_legacy_sponsors_are_tier1(self):
-        cfg = self.cfg(image_daily_quota_tier1=1, image_daily_quota_tier2=9, sponsor_ids=['9'])
-        self.assertEqual((1, 9, 1), (quota.daily_limit(cfg, '1'), quota.daily_limit(cfg, '2'), quota.daily_limit(cfg, '9')))
+        cfg = self.cfg(image_weekly_quota_tier1=1, image_weekly_quota_tier2=9, sponsor_ids=['9'])
+        self.assertEqual((1, 9, 1), (quota.weekly_limit(cfg, '1'), quota.weekly_limit(cfg, '2'), quota.weekly_limit(cfg, '9')))
 
     def test_expired_sponsor_has_no_quota(self):
         cfg = self.cfg(sponsor_expiry={'2': '2026-11-01'})
-        self.assertEqual(0, quota.daily_limit(cfg, '2', now=NOW))
-        self.assertEqual(5, quota.daily_limit(self.cfg(sponsor_expiry={'2': '2026-12-14'}), '2', now=NOW))
+        self.assertEqual(0, quota.weekly_limit(cfg, '2', now=NOW))
+        self.assertEqual(40, quota.weekly_limit(self.cfg(sponsor_expiry={'2': '2026-12-14'}), '2', now=NOW))
 
-    def test_reserve_release_and_day_rollover(self):
+    def test_reserve_release_and_week_rollover(self):
+        # NOW 是周日（2026-11-22）：前一天（周六）同一周，后一天（周一）是新的一周
         store = FakeStore()
         self.assertTrue(quota.reserve(store, 'u', 2, NOW))
         self.assertTrue(quota.reserve(store, 'u', 2, NOW))
         self.assertFalse(quota.reserve(store, 'u', 2, NOW))
         quota.release(store, 'u', NOW)
         self.assertTrue(quota.reserve(store, 'u', 2, NOW))
-        self.assertEqual(2, quota.used_today(store, 'u', NOW))
-        self.assertEqual(0, quota.used_today(store, 'u', NOW + 86400))         # 第二天归零
+        self.assertEqual(2, quota.used_this_week(store, 'u', NOW))
+        self.assertEqual(2, quota.used_this_week(store, 'u', NOW - 86400))         # 同一周内不归零
+        self.assertEqual(0, quota.used_this_week(store, 'u', NOW + 86400))         # 周一零点归零
         self.assertTrue(quota.reserve(store, 'u', 2, NOW + 86400))
+
+    def test_week_starts_on_monday_local_midnight(self):
+        monday = time.mktime((2026, 11, 23, 0, 0, 0, 0, 0, -1))
+        sunday_late = monday - 1
+        self.assertEqual('20261116', quota._this_week(sunday_late))
+        self.assertEqual('20261123', quota._this_week(monday))
+        self.assertEqual('20261123', quota._this_week(monday + 6 * 86400 + 86399))
+        self.assertEqual('20261130', quota._this_week(monday + 7 * 86400))
 
     def test_release_never_goes_negative_and_unlimited_still_counts(self):
         store = FakeStore()
         quota.release(store, 'u', NOW)
-        self.assertEqual(0, quota.used_today(store, 'u', NOW))
+        self.assertEqual(0, quota.used_this_week(store, 'u', NOW))
         for _ in range(10):
             self.assertTrue(quota.reserve(store, 'u', None, NOW))
-        self.assertEqual(10, quota.used_today(store, 'u', NOW))
+        self.assertEqual(10, quota.used_this_week(store, 'u', NOW))
 
     def test_proactive_is_separate_and_capped(self):
         store = FakeStore()
         self.assertTrue(quota.reserve_proactive(store, 'u', 1, NOW))
         self.assertFalse(quota.reserve_proactive(store, 'u', 1, NOW))
-        self.assertEqual(0, quota.used_today(store, 'u', NOW))                  # 不占用户额度
+        self.assertEqual(0, quota.used_this_week(store, 'u', NOW))                  # 不占用户额度
         quota.release_proactive(store, 'u', NOW)
         self.assertTrue(quota.reserve_proactive(store, 'u', 1, NOW))
 
@@ -243,7 +268,7 @@ class RequestTest(unittest.TestCase):
         self.assertNotIn('一档', text)                                    # 公开文案不出现档位和张数
         self.assertNotIn('二档', text)
         self.assertFalse(any(ch.isdigit() for ch in text))
-        self.assertEqual(0, quota.used_today(runtime.store, '999'))
+        self.assertEqual(0, quota.used_this_week(runtime.store, '999'))
         self.assertEqual([], client.requests)
 
     def test_sponsor_request_runs_and_consumes_quota(self):
@@ -251,21 +276,25 @@ class RequestTest(unittest.TestCase):
         runtime.gateway = FakeGateway([GOOD_PLAN])
         ack = service.request(make_msg(), '歌伊现在的样子')
         self.assertIn('📸', ack)
-        self.assertIn('还剩 2 张', ack)                                 # 一档每天 3 张，用掉 1 张
+        self.assertIn('这周还剩 39 张', ack)                              # 一档每周 40 张，用掉 1 张
         self.assertEqual(1, len(client.requests))
-        self.assertEqual(1, quota.used_today(runtime.store, UID))
+        self.assertEqual(1, quota.used_this_week(runtime.store, UID))
         self.assertEqual(1, len(runtime.replies))                       # 图本身
         self.assertIn('[CQ:image,file=file:///', runtime.replies[0])
 
     def test_quota_exhausted_blocks_without_calling_anything(self):
-        service, runtime, client = make_service(image_user_cooldown_seconds=0)
+        service, runtime, client = make_service(image_user_cooldown_seconds=0, image_weekly_quota_tier1=3)
         for _ in range(3):
             self.assertIn('📸', service.request(make_msg(), 'x'))
-        self.assertIn('用完', service.request(make_msg(), 'x'))
+        refused = service.request(make_msg(), 'x')
+        self.assertIn('用完', refused)
+        self.assertIn('每周 3 张', refused)
+        self.assertIn('下周一', refused)
         self.assertEqual(3, len(client.requests))
 
-    def test_tier2_gets_five(self):
-        service, runtime, client = make_service(sponsor_tier1_ids=[], sponsor_tier2_ids=[UID], image_user_cooldown_seconds=0)
+    def test_tier2_has_its_own_weekly_limit(self):
+        service, runtime, client = make_service(sponsor_tier1_ids=[], sponsor_tier2_ids=[UID], image_user_cooldown_seconds=0,
+                                                image_weekly_quota_tier2=5)
         for _ in range(5):
             self.assertIn('📸', service.request(make_msg(), 'x'))
         self.assertIn('用完', service.request(make_msg(), 'x'))
@@ -280,7 +309,7 @@ class RequestTest(unittest.TestCase):
         service, runtime, client = make_service(sync=False)
         self.assertIn('📸', service.request(make_msg(), 'x'))
         self.assertIn('还没拍好', service.request(make_msg(), 'x'))
-        self.assertEqual(1, quota.used_today(runtime.store, UID))
+        self.assertEqual(1, quota.used_this_week(runtime.store, UID))
         service2, _, _ = make_service()
         self.assertIn('📸', service2.request(make_msg(), 'x'))
         self.assertIn('稍等', service2.request(make_msg(), 'x'))       # 冷却
@@ -290,7 +319,7 @@ class RequestTest(unittest.TestCase):
         self.assertIn('📸', service.request(make_msg('1'), 'x'))
         self.assertIn('📸', service.request(make_msg('2'), 'x'))
         self.assertIn('排队', service.request(make_msg('3'), 'x'))
-        self.assertEqual(0, quota.used_today(runtime.store, '3'))
+        self.assertEqual(0, quota.used_this_week(runtime.store, '3'))
 
     def test_group_toggle_resting_and_asleep(self):
         service, runtime, _ = make_service(image_gen_group_enabled=False)
@@ -301,12 +330,12 @@ class RequestTest(unittest.TestCase):
         runtime.resting = False
         runtime.sleep = types.SimpleNamespace(phase=lambda: 'asleep')
         self.assertIn('睡着', service.request(make_msg(), 'x'))
-        self.assertEqual(0, quota.used_today(runtime.store, UID))
+        self.assertEqual(0, quota.used_this_week(runtime.store, UID))
         self.assertIn('📸', service.request(make_msg(MASTER), 'x'))          # 骰主不受睡眠限制
 
     def test_quota_text(self):
         service, runtime, _ = make_service()
-        self.assertIn('0/3', service.quota_text(make_msg()))
+        self.assertIn('本周的拍照额度：0/40', service.quota_text(make_msg()))
         self.assertIn('赞助者', service.quota_text(make_msg('999')))
         self.assertIn('不限', service.quota_text(make_msg(MASTER)))
 
@@ -321,11 +350,40 @@ class ProcessTest(unittest.TestCase):
     def test_success_uses_portrait_and_default_artist(self):
         service, runtime, client, _ = self.run_request()
         req = client.requests[0]
-        self.assertEqual(portraits.load_portrait('travel'), req.reference)
+        self.assertEqual(nai.MODEL_V5_FULL, req.model)
+        self.assertEqual(1, len(req.references))
+        self.assertEqual(portraits.load_portrait('travel'), req.references[0]['image'])
+        self.assertEqual('character', req.references[0]['type'])
+        self.assertEqual([5.0], nai.build_body(req, 1)['parameters']['director_reference_strength_values'])
+        self.assertNotIn('white long coat', req.prompt)
         self.assertTrue(req.prompt.startswith(prompt_writer.DEFAULT_ARTIST.split(',')[0]))
         self.assertIn('rating:general', req.prompt)
         self.assertEqual('image_prompt', runtime.gateway.requests[0][1])
-        self.assertEqual(1, quota.used_today(runtime.store, UID))
+        self.assertEqual(1, quota.used_this_week(runtime.store, UID))
+
+    def test_success_combines_character_style_and_outfit_references_and_selects_model(self):
+        old_root = portraits.PORTRAIT_DIR
+        try:
+            with tempfile.TemporaryDirectory() as root:
+                portraits.PORTRAIT_DIR = __import__('pathlib').Path(root)
+                portraits.PORTRAIT_DIR.mkdir(parents=True, exist_ok=True)
+                for name in ('standard.jpg', 'travel.jpg', 'style.png', 'outfit.png'):
+                    with open(portraits.PORTRAIT_DIR / name, 'wb') as stream:
+                        stream.write(png())
+                _, _, client, _ = self.run_request(
+                    image_gen_model=nai.MODEL_V5_CURATED,
+                    image_style_reference='style.png', image_outfit_reference='outfit.png')
+                req = client.requests[0]
+                self.assertEqual(nai.MODEL_V5_CURATED, req.model)
+                self.assertEqual(['character', 'style', 'outfit'], [item['type'] for item in req.references])
+                self.assertEqual([5.0, 1.0, 1.0], [item['strength'] for item in req.references])
+        finally:
+            portraits.PORTRAIT_DIR = old_root
+
+    def test_v45_keeps_its_own_character_reference_limit(self):
+        _, _, client, _ = self.run_request(image_gen_model=nai.MODEL_V45_FULL)
+        params = nai.build_body(client.requests[0], 1)['parameters']
+        self.assertEqual([1.0], params['director_reference_strength_values'])
 
     def test_custom_artist_from_config(self):
         _, _, client, _ = self.run_request(image_artist='artist:foo, artist:bar')
@@ -376,19 +434,19 @@ class ProcessTest(unittest.TestCase):
         decline = json.dumps({'decline': True, 'decline_reason': '才、才不要啦……'})
         service, runtime, client, _ = self.run_request(replies=[decline])
         self.assertEqual([], client.requests)
-        self.assertEqual(0, quota.used_today(runtime.store, UID))
+        self.assertEqual(0, quota.used_this_week(runtime.store, UID))
         self.assertIn('才、才不要啦', runtime.replies[0])
 
     def test_writer_failure_refunds(self):
         service, runtime, client, _ = self.run_request(replies=['not json', 'still not json'])
-        self.assertEqual(0, quota.used_today(runtime.store, UID))
+        self.assertEqual(0, quota.used_this_week(runtime.store, UID))
         self.assertIn('次数没扣', runtime.replies[0])
         self.assertEqual([], client.requests)
 
     def test_nai_errors_refund_with_friendly_text(self):
         for error in (nai.NaiError('站点正忙'), nai.NaiUnavailable('HTTP 401')):
             service, runtime, client, _ = self.run_request(client=FakeClient(error))
-            self.assertEqual(0, quota.used_today(runtime.store, UID))
+            self.assertEqual(0, quota.used_this_week(runtime.store, UID))
             self.assertIn('次数没扣', runtime.replies[0])
             self.assertNotIn('401', runtime.replies[0])                  # 不把内部错误给用户看
 
@@ -397,13 +455,13 @@ class ProcessTest(unittest.TestCase):
         runtime.accept = False
         runtime.gateway = FakeGateway([GOOD_PLAN])
         service.request(make_msg(), 'x')
-        self.assertEqual(0, quota.used_today(runtime.store, UID))
+        self.assertEqual(0, quota.used_this_week(runtime.store, UID))
 
     def test_unexpected_exception_refunds_and_releases_busy(self):
         service, runtime, client = make_service()
         runtime.gateway = types.SimpleNamespace(chat=lambda *a, **k: 1 / 0)
         service.request(make_msg(), 'x')
-        self.assertEqual(0, quota.used_today(runtime.store, UID))
+        self.assertEqual(0, quota.used_this_week(runtime.store, UID))
         self.assertNotIn(UID, service._busy)
         self.assertEqual(0, service._pending)
 
@@ -411,7 +469,7 @@ class ProcessTest(unittest.TestCase):
         lingerie = json.dumps(dict(json.loads(GOOD_PLAN), outfit_note='lace lingerie', rating='sensitive'))
         service, runtime, client, _ = self.run_request(replies=[lingerie, lingerie])
         self.assertEqual([], client.requests)                             # 两次都被本地规则拦下，没出图
-        self.assertEqual(0, quota.used_today(runtime.store, UID))
+        self.assertEqual(0, quota.used_this_week(runtime.store, UID))
 
     def test_sleepwear_allowed_at_stage4_private(self):
         gown = json.dumps(dict(json.loads(GOOD_PLAN), outfit_ref='standard', outfit_note='white cotton nightgown',
@@ -455,7 +513,7 @@ class AckWordingTest(unittest.TestCase):
         service, _, _ = make_service(sync=False)
         ack = service.request(make_msg(), svc.SELFIE_REQUEST)
         self.assertIn('半分钟', ack)
-        self.assertIn('还剩 2 张', ack)
+        self.assertIn('还剩 39 张', ack)
 
     def test_failure_texts_are_photo_voice_and_say_not_charged(self):
         service, runtime, client, _ = ProcessTest().run_request(client=FakeClient(nai.NaiError('x')))
@@ -483,10 +541,14 @@ class SelfieContextTest(unittest.TestCase):
         self.assertEqual([], runtime.gateway.requests)                    # 没调写词模型
         self.assertEqual(1, len(client.requests))
         prompt = client.requests[0].prompt
-        for needle in ('upper body', 'looking at viewer', 'church dormitory', 'rating:general', '1.2::blue hair::'):
+        for needle in ('upper body', 'looking at viewer', 'church dormitory', 'rating:general'):
             self.assertIn(needle, prompt)
-        self.assertEqual(portraits.load_portrait('standard'), client.requests[0].reference)
-        self.assertEqual(1, quota.used_today(runtime.store, UID))         # 占位图照常扣次数
+        self.assertNotIn('blue hair', prompt)
+        self.assertEqual(nai.MODEL_V5_FULL, client.requests[0].model)
+        self.assertEqual(5.0, client.requests[0].references[0]['strength'])
+        self.assertEqual(1, len(client.requests[0].references))
+        self.assertEqual(portraits.load_portrait('standard'), client.requests[0].references[0]['image'])
+        self.assertEqual(1, quota.used_this_week(runtime.store, UID))         # 占位图照常扣次数
         self.assertIn('房间里的简单自拍', runtime.tracked[0][1])
 
     def test_stale_context_does_not_count(self):
@@ -536,19 +598,19 @@ class SelfieContextTest(unittest.TestCase):
         service, runtime, client = make_service(sponsor_tier1_ids=[UID, '1000000009'], image_user_cooldown_seconds=0)
         runtime.gateway = FakeGateway([GOOD_PLAN] * 3)
         ack = service.request(make_msg(UID, group=True), svc.SELFIE_REQUEST)
-        self.assertIn('还剩 2 张', ack)
-        self.assertEqual(1, quota.used_today(runtime.store, UID))
-        self.assertEqual(0, quota.used_today(runtime.store, '1000000009'))      # 同群的别人不受影响
+        self.assertIn('还剩 39 张', ack)
+        self.assertEqual(1, quota.used_this_week(runtime.store, UID))
+        self.assertEqual(0, quota.used_this_week(runtime.store, '1000000009'))      # 同群的别人不受影响
         self.assertTrue(runtime.replies[0].startswith('[CQ:at,qq=%s]' % UID))   # 图 @ 的是发指令的人
         service.request(make_msg('1000000009', group=True), svc.SELFIE_REQUEST)
-        self.assertEqual(1, quota.used_today(runtime.store, '1000000009'))
+        self.assertEqual(1, quota.used_this_week(runtime.store, '1000000009'))
 
     def test_group_non_sponsor_cannot_draw_and_is_not_charged(self):
         service, runtime, client = make_service()
         text = service.request(make_msg('999', group=True), svc.SELFIE_REQUEST)
         self.assertIn('赞助者', text)
         self.assertEqual([], client.requests)
-        self.assertEqual(0, quota.used_today(runtime.store, '999'))
+        self.assertEqual(0, quota.used_this_week(runtime.store, '999'))
 
     def test_group_placeholder_ignores_other_peoples_chat(self):
         turns = [{'role': 'user', 'sender_id': 'other', 'content': '别人在聊的事', 'metadata': {}, 'created_at': time.time() - 60}]
@@ -580,8 +642,9 @@ class ProactiveTest(unittest.TestCase):
         msg = make_msg(uid='999')                                         # 非赞助者也能收到歌伊主动发的图
         self.assertTrue(service.maybe_proactive(msg, '外头下起雨了', 4, '外头下起细雨', now=NOW))
         self.assertEqual(1, len(client.requests))
-        self.assertEqual(0, quota.used_today(runtime.store, '999'))
-        self.assertEqual(1, quota.proactive_used(runtime.store, '999'))
+        self.assertEqual(0, quota.used_this_week(runtime.store, '999', NOW))
+        # 必须带上 NOW：发送时用的是固定时间，断言若用真实时间，日期一过就会误报失败
+        self.assertEqual(1, quota.proactive_used(runtime.store, '999', NOW))
         self.assertFalse(service.maybe_proactive(msg, '又来了', 4, now=NOW))   # 每人每天最多一张
         self.assertEqual(1, len(client.requests))
 
@@ -648,21 +711,53 @@ class IntegrationTest(unittest.TestCase):
         runtime.image_service = service
         runtime.gateway = FakeGateway([GOOD_PLAN])
         router = CommandRouter(runtime)
-        self.assertTrue(router._try_image(make_msg(), '歌伊自拍'))
+        # 走正式入口 try_handle（指令由登记表分发），而不是调内部方法
+        self.assertTrue(router.try_handle(say('歌伊自拍')))
         self.assertTrue(any('📸' in text for text in runtime.replies))      # 测试用同步线程池，图会先于回应话发出
         self.assertEqual(1, len(client.requests))
-        self.assertFalse(router._try_image(make_msg(), '歌伊画画好看吗'))
+        self.assertFalse(router.try_handle(say('歌伊画画好看吗')))
         runtime.replies.clear()
-        self.assertTrue(router._try_image(make_msg(), '歌伊画图额度'))
-        self.assertIn('1/3', runtime.replies[0])
+        self.assertTrue(router.try_handle(say('歌伊画图额度')))
+        self.assertIn('1/40', runtime.replies[0])
+        self.assertIn('本周', runtime.replies[0])
+
+    def test_command_router_passes_style_to_selfie_and_scene_generation(self):
+        from newGeYi.imagegen.styles import STYLE_PRESETS
+        from newGeYi.routing.commands import CommandRouter
+
+        for command, style in (('歌伊自拍1', '1'), ('歌伊画图：２ 在窗边喝茶', '2'), ('歌伊自拍 3', '3')):
+            with self.subTest(command=command):
+                service, runtime, client = make_service(image_artist='artist:old-default')
+                runtime.image_service = service
+                runtime.gateway = FakeGateway([GOOD_PLAN])
+                self.assertTrue(CommandRouter(runtime).try_handle(say(command)))
+                req = client.requests[0]
+                self.assertTrue(req.prompt.startswith(STYLE_PRESETS[style] + ', rating:general, '))
+                if style == '2':
+                    self.assertIn('在窗边喝茶', runtime.gateway.requests[0][0].messages[-1]['content'])
+                    self.assertNotIn('２ 在窗边喝茶', runtime.gateway.requests[0][0].messages[-1]['content'])
+                else:
+                    self.assertEqual([], runtime.gateway.requests)
+
+    def test_invalid_style_does_not_consume_quota(self):
+        from newGeYi.routing.commands import CommandRouter
+
+        service, runtime, client = make_service()
+        runtime.image_service = service
+        router = CommandRouter(runtime)
+        self.assertTrue(router.try_handle(say('歌伊画图 4 在窗边喝茶')))
+        self.assertIn('请选择 1、2 或 3', runtime.replies[-1])
+        self.assertFalse(router.try_handle(say('歌伊自拍 好不好看')))
+        self.assertEqual([], client.requests)
+        self.assertEqual(0, quota.used_this_week(runtime.store, UID))
 
     def test_command_router_ignores_bots(self):
         from newGeYi.routing.commands import CommandRouter
         service, runtime, client = make_service()
         runtime.image_service = service
-        msg = make_msg()
+        msg = say('歌伊自拍')
         msg = type(msg)(**{**msg.__dict__, 'sender_is_bot': True})
-        self.assertFalse(CommandRouter(runtime)._try_image(msg, '歌伊自拍'))
+        self.assertFalse(CommandRouter(runtime).try_handle(msg))        # 机器人发的不当指令，落回聊天流程
 
     def test_private_active_attaches_picture_after_text(self):
         from newGeYi.routing.private_active import PrivateActiveService
@@ -699,15 +794,15 @@ class IntegrationTest(unittest.TestCase):
     def test_new_config_keys_have_defaults_and_panel_support(self):
         from newGeYi import config as plugin_config
         from newGeYi import panel_helpers
-        for key in ('image_gen_enabled', 'image_gen_group_enabled', 'image_daily_quota_tier1', 'image_daily_quota_tier2',
+        for key in ('image_gen_enabled', 'image_gen_group_enabled', 'image_weekly_quota_tier1', 'image_weekly_quota_tier2',
                     'image_proactive_enabled', 'image_proactive_chance', 'image_allow_intimate', 'image_artist'):
             self.assertIn(key, plugin_config.DEFAULT_CONFIG, key)
             self.assertIn(key, panel_helpers.EDITABLE_KEYS, key)
         self.assertFalse(plugin_config.DEFAULT_CONFIG['image_gen_enabled'])
         self.assertFalse(plugin_config.DEFAULT_CONFIG['image_proactive_enabled'])
         self.assertFalse(plugin_config.DEFAULT_CONFIG['image_allow_intimate'])
-        self.assertEqual((3, 5), (plugin_config.DEFAULT_CONFIG['image_daily_quota_tier1'],
-                                  plugin_config.DEFAULT_CONFIG['image_daily_quota_tier2']))
+        self.assertEqual((40, 40), (plugin_config.DEFAULT_CONFIG['image_weekly_quota_tier1'],
+                                  plugin_config.DEFAULT_CONFIG['image_weekly_quota_tier2']))
 
     def test_api_key_config_is_redacted_in_panel(self):
         from newGeYi import panel_helpers

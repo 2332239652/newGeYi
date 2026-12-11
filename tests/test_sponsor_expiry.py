@@ -12,6 +12,7 @@ import time
 import types
 import unittest
 from datetime import date
+from unittest.mock import patch
 
 os.environ.setdefault('GEYI_DATA_DIR', tempfile.mkdtemp(prefix='geyi_sponsor_expiry_'))
 
@@ -30,7 +31,8 @@ def ts(y, m, d, hour=12):
 def cfg(**extra):
     base = {'sponsor_tier1_ids': [], 'sponsor_tier2_ids': [], 'sponsor_ids': [], 'beta_ids': [],
             'private_daily_quota_sponsor_tier1': 100, 'private_daily_quota_sponsor_tier2': 120,
-            'sponsor_memory_keep': True, 'sponsor_fact_floor': 8}
+            'sponsor_memory_keep': True, 'sponsor_fact_floor': 8,
+            'card_image_enabled': False}  # 本文件断言文字回复；图片版见 test_cards.py
     base.update(extra)
     return base
 
@@ -291,13 +293,14 @@ class CommandTest(unittest.TestCase):
             self.run_cmd(text)
             self.assertEqual(self.saved, [], text)
 
-    def test_renew_add_and_subtract(self):
+    @patch.object(sponsors, 'today_of', return_value=date(2026, 11, 29))
+    def test_renew_add_and_subtract(self, _today):
         self.run_cmd('赞助加 123 1 1')
-        base = self.expiry('123')
+        self.assertEqual(self.expiry('123'), date(2026, 12, 29))
         self.assertIn('续费', self.run_cmd('赞助续 123 2'))
-        self.assertEqual(self.expiry('123'), sponsors.add_months(base, 2))
+        self.assertEqual(self.expiry('123'), date(2027, 2, 28))
         self.assertIn('减', self.run_cmd('赞助续 123 -1'))
-        self.assertEqual(self.expiry('123'), sponsors.add_months(base, 1))
+        self.assertEqual(self.expiry('123'), date(2027, 1, 28))
 
     def test_renew_unknown_member_and_bad_format(self):
         self.assertIn('不在赞助名单', self.run_cmd('赞助续 123 1'))

@@ -192,21 +192,21 @@ class MessageRouter:
                     if coordinator is not None:
                         coordinator.offer(msg)
                         return
-                    allowed, why = self._private_gate().allow(msg)
-                    if not allowed:
-                        if why.startswith('quota'):
-                            logger.info('私聊额度用尽（%s），本条不回 | %s',
-                                        why, msg.session.as_text()[-12:])
-                            hint = self._quota_hint(msg, why)
-                            if hint:
-                                self.r.reply(msg, hint)
-                        else:
-                            logger.debug('私聊闸门拦住（%s）| %s', why,
-                                         msg.session.as_text()[-12:])
-                        self._debug(msg, directed, passive_allowed, '私聊闸门：' + why)
+                    gate = self._private_gate()
+                    queued, why = gate.run_gated(
+                        msg, lambda: self.r.scheduler.submit(msg, kind='passive'))
+                    if queued:
                         return
-                    if self.r.scheduler.submit(msg, kind='passive'):
-                        self._private_gate().commit(msg.session.as_text())
+                    if why.startswith('quota'):
+                        logger.info('私聊额度用尽（%s），本条不回 | %s',
+                                    why, msg.session.as_text()[-12:])
+                        hint = self._quota_hint(msg, why)
+                        if hint:
+                            self.r.reply(msg, hint)
+                    else:
+                        logger.debug('私聊闸门拦住（%s）| %s', why,
+                                     msg.session.as_text()[-12:])
+                    self._debug(msg, directed, passive_allowed, '私聊闸门：' + why)
                     return
                 # 群聊保持原有即时被动回复流程。
                 if not self.r.scheduler.submit(msg, kind='passive'):

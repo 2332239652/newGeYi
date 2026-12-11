@@ -1,14 +1,15 @@
 # -*- encoding: utf-8 -*-
 """歌伊生图原型验收工具：situation → 画面导演写提示词 → 本地约束 → NovelAI 精确参考出图 → 报告。
 
-用法（在 plugin/app 目录下，按脚本路径运行，不能 -m；Git Bash 里用完整 python 路径，见 CLAUDE.md）：
+用法（在 plugin/app 目录下，按脚本路径运行，不能 -m；Git Bash 里用完整 python 路径，见 docs/process/LOCAL_ENV.md）：
 
     python newGeYi/tools/probe_imagegen.py --dry                         # 只写提示词，不出图（不花积分）
     python newGeYi/tools/probe_imagegen.py --only 1,5 --out 目录        # 只跑指定场景
+    python newGeYi/tools/probe_imagegen.py --model nai-diffusion-5-curated --style-reference style.png --out 目录
     python newGeYi/tools/probe_imagegen.py --live-session <会话键>       # 加一个读线上真实处境的场景（只读 SQLite）
 
-- 提示词模型：线上 config.json 里只保留 --provider（默认 main-chat：首位前台渠道，gemini-3.8-flash、low 思考），去掉故障转移；
-- 出图：NovelAI 积分站开放接口 + 精确参考（歌伊立绘三款）；uai_ token 默认读 NovelAIPainterV9 的 api_keys.json（只读，不复制、不打印）；
+- 提示词模型：默认沿用后台渠道组，可用 --provider 单独指定一条后台渠道；
+- 出图：NovelAI V5 角色参考可组合画风和服装参考。令牌默认读 NovelAIPainterV9 的 api_keys.json。
 - 全程只读线上，不发消息；图和报告写到 --out（默认系统临时目录下带时间的文件夹）。
 """
 
@@ -83,19 +84,33 @@ def scenarios(Situation):
     ]
 
 
+def build_probe_request(plan, args, nai, portraits, prompt_writer):
+    req = prompt_writer.assemble(plan, artist=args.artist or prompt_writer.DEFAULT_ARTIST)
+    req.model = nai.normalize_model(args.model)
+    req.references = [{'image': portraits.load_portrait(plan.outfit_ref), 'type': 'character',
+                       'strength': args.character_strength}]
+    style = portraits.load_optional_reference(args.style_reference)
+    outfit = portraits.load_optional_reference(args.outfit_reference)
+    if style:
+        req.references.append({'image': style, 'type': 'style', 'strength': args.style_strength})
+    if outfit and not plan.outfit_note:
+        req.references.append({'image': outfit, 'type': 'outfit', 'strength': args.outfit_strength})
+    req.ref_fidelity = args.fidelity
+    req.seed = args.seed
+    return req
+
+
 def run(args) -> int:
     _install_requests_if_missing()
+    live = Path(args.data_dir).resolve()
     scratch = Path(tempfile.mkdtemp(prefix='geyi_probe_img_'))
-    config = json.loads((LIVE / 'config.json').read_text(encoding='utf-8'))
-    providers = [p for p in config.get('providers', []) if p.get('name') == args.provider]
-    if not providers:
-        raise SystemExit(f'线上配置里没有渠道 {args.provider!r}')
-    config['providers'] = providers
-    config.pop('failover', None)
+    config = json.loads((live / 'config.json').read_text(encoding='utf-8'))
+    if args.provider:
+        config['background_provider_order'] = [args.provider]
     (scratch / 'config.json').write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
     for name in ('role_prompt.webui.txt', 'role_prompt.txt'):
-        if (LIVE / name).is_file():
-            shutil.copy(LIVE / name, scratch / name)
+        if (live / name).is_file():
+            shutil.copy(live / name, scratch / name)
     os.environ['GEYI_DATA_DIR'] = str(scratch)
     sys.path.insert(0, str(APP_DIR))
 
@@ -103,6 +118,7 @@ def run(args) -> int:
     from newGeYi.imagegen import client as nai  # noqa: PLC0415
     from newGeYi.imagegen import portraits, prompt_writer  # noqa: PLC0415
     from newGeYi.imagegen.situation import Situation, from_sqlite  # noqa: PLC0415
+    portraits.PORTRAIT_DIR = Path(args.portrait_dir).resolve()
 
     runtime = main._runtime
     if not hasattr(runtime, 'gateway'):
@@ -117,7 +133,7 @@ def run(args) -> int:
     items = scenarios(Situation)
     if args.live_session:
         uid = args.live_session.rsplit(':', 1)[-1]
-        sit = from_sqlite(str(LIVE / 'geyi.sqlite3'), args.live_session, uid, request=args.live_request)
+        sit = from_sqlite(str(live / 'geyi.sqlite3'), args.live_session, uid, request=args.live_request)
         sit.label = '线上真实处境（' + uid[-4:] + '）'
         items.append(sit)
     only = {int(x) for x in args.only.split(',')} if args.only else set(range(1, len(items) + 1))
@@ -135,15 +151,13 @@ def run(args) -> int:
         row = {'i': index, 'label': sit.label, 'stage': sit.stage, 'trace': trace, 'write_s': write_s, 'plan': plan,
                'file': '', 'gen_s': 0.0, 'error': '', 'request': None}
         if plan and not plan.decline:
-            req = prompt_writer.assemble(plan, artist=args.artist or prompt_writer.DEFAULT_ARTIST)
-            req.reference = portraits.load_portrait(plan.outfit_ref)
-            req.ref_fidelity = args.fidelity
-            req.seed = args.seed
+            req = build_probe_request(plan, args, nai, portraits, prompt_writer)
             row['request'] = req
             if client:
                 try:
                     res = client.generate(req)
-                    path = out / f'{index:02d}_{sit.label.split("（")[0].replace("·", "_")}_{plan.outfit_ref}.png'
+                    extension = '.webp' if res.png[:4] == b'RIFF' and res.png[8:12] == b'WEBP' else '.png'
+                    path = out / f'{index:02d}_{sit.label.split("（")[0].replace("·", "_")}_{plan.outfit_ref}{extension}'
                     path.write_bytes(res.png)
                     row['file'] = path.name
                     row['gen_s'] = res.elapsed_ms / 1000.0
@@ -169,8 +183,8 @@ def run(args) -> int:
     deltas = {k: (b[k], a[k]) for k in b if k in a and b[k] != a[k]}
 
     lines = ['# 歌伊生图原型验收报告', '',
-             f'- 提示词模型渠道：{args.provider}；出图：NovelAI 精确参考（V4.5 Full，fidelity={args.fidelity}）；画师串：'
-             f'{"默认（预设 7）" if not args.artist else args.artist[:40]}',
+             f'- 提示词模型渠道：{args.provider}；出图：NovelAI {nai.normalize_model(args.model)} 角色/画风/服装精确参考；画师串：'
+             f'{"默认（V5 测试预设）" if not args.artist else args.artist[:40]}',
              f'- 场景 {len(rows)} 个；{"仅写提示词（--dry）" if args.dry else "已出图"}']
     if deltas:
         lines.append('- 账户数字字段变化（出图前→后）：' + '；'.join(f'{k}: {x}→{y}' for k, (x, y) in deltas.items()))
@@ -204,10 +218,20 @@ def main_cli(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--dry', action='store_true', help='只写提示词，不出图（不花积分）')
     parser.add_argument('--only', default='', help='只跑这些场景序号，逗号分隔')
-    parser.add_argument('--provider', default='main-chat')
+    parser.add_argument('--provider', default='', help='仅使用指定后台渠道（默认沿用后台组）')
     parser.add_argument('--token-file', default=str(NAI_KEYS))
-    parser.add_argument('--artist', default='', help='覆盖画师串（默认 NovelAIPainterV8 预设 7）')
-    parser.add_argument('--fidelity', type=float, default=1.0, help='精确参考保真度（0~1）')
+    parser.add_argument('--data-dir', default=str(LIVE), help='配置与 SQLite 目录（只读）')
+    parser.add_argument('--portrait-dir', default=str(HERE.parent / 'data' / 'portraits'),
+                        help='角色参考图目录（只读）')
+    parser.add_argument('--artist', default='', help='覆盖画师串（默认 V5 测试预设）')
+    parser.add_argument('--model', choices=('nai-diffusion-5-full', 'nai-diffusion-5-curated'),
+                        default='nai-diffusion-5-full', help='NovelAI V5 模型')
+    parser.add_argument('--style-reference', default='', help='data/portraits/ 内画风参考图片名')
+    parser.add_argument('--outfit-reference', default='', help='data/portraits/ 内服装参考图片名（计划换装时跳过）')
+    parser.add_argument('--character-strength', type=float, default=5.0, help='V5 角色参考强度（0~5，默认 5）')
+    parser.add_argument('--style-strength', type=float, default=1.0, help='V5 画风参考强度（0~5）')
+    parser.add_argument('--outfit-strength', type=float, default=1.0, help='V5 服装参考强度（0~5）')
+    parser.add_argument('--fidelity', type=float, default=1.0, help='V4.5 精确参考保真度（0~1）')
     parser.add_argument('--seed', type=int, default=None)
     parser.add_argument('--live-session', default='', help='再加一个场景：读线上这个会话键的真实处境（只读）')
     parser.add_argument('--live-request', default='', help='与 --live-session 配合：对方点名想看的画面')

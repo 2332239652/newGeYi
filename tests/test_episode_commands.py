@@ -12,8 +12,8 @@ from unittest.mock import patch
 os.environ.setdefault('GEYI_DATA_DIR', tempfile.mkdtemp(prefix='geyi_episode_command_data_'))
 
 from newGeYi.memory.spaces import (  # noqa: E402
-    current_space, ensure_space, list_stories, new_story, pause_story, resume_story,
-    snapshot_space, space_boundary,
+    current_space, ensure_exploration_space, exploration_enabled, list_stories, new_story, pause_story,
+    resume_story, set_exploration, snapshot_space, space_boundary,
 )
 from newGeYi.models import IncomingMessage, SessionKey  # noqa: E402
 from newGeYi.routing.commands import CommandRouter  # noqa: E402
@@ -48,7 +48,7 @@ class EpisodeCommandsTest(unittest.TestCase):
         self.is_master = False
         self.is_admin = True
         self.runtime = types.SimpleNamespace(
-            store=self.store, config={},
+            store=self.store, config={'card_image_enabled': False},
             permissions=types.SimpleNamespace(is_master=lambda msg: self.is_master,
                                               is_group_admin=lambda msg: self.is_admin),
             reply=lambda msg, text: self.replies.append(text),
@@ -127,20 +127,27 @@ class EpisodeCommandsTest(unittest.TestCase):
         self.assertFalse(self.router.try_handle(message('普通聊天')))
 
     def test_story_command_pause_resume_and_restart(self):
-        self.run_command('新建剧情 厨房')
-        first = current_space(self.store, self.key)
-        self.run_command('剧情模式关')
-        self.assertEqual(current_space(self.store, self.key), 'chat')
-        self.run_command('续接剧情')
-        self.assertEqual(current_space(self.store, self.key), first)
-        self.run_command('重开剧情 厨房')
-        self.assertNotEqual(current_space(self.store, self.key), first)
-        self.assertIn('1. 厨房', self.run_command('剧情篇章'))
-        self.run_command('续接剧情 1')
-        self.assertEqual(current_space(self.store, self.key), first)
-        self.run_command('剧情模式关')
-        self.run_command('续接剧情')
-        self.assertEqual(current_space(self.store, self.key), first)
+        pkey = private_message().session.as_text()
+
+        def run(text):
+            self.assertTrue(self.router.try_handle(private_message(text, uid='111')))
+            return self.replies[-1]
+
+        run('新建剧情 厨房')
+        first = current_space(self.store, pkey)
+        self.assertTrue(first.startswith('story:'))
+        run('沉浸模式关')
+        self.assertEqual(current_space(self.store, pkey), 'chat')
+        run('续接剧情')
+        self.assertEqual(current_space(self.store, pkey), first)
+        run('重开剧情 厨房')
+        self.assertNotEqual(current_space(self.store, pkey), first)
+        self.assertIn('1. 【沉浸】厨房', run('剧情篇章'))
+        run('续接剧情 1')
+        self.assertEqual(current_space(self.store, pkey), first)
+        # 剧情模式只动世界书增量开关（会话级）：群里关掉它不该停掉私聊正在演的篇章
+        self.assertIn('世界书恢复日常注入上限', self.run_command('剧情模式关'))
+        self.assertEqual(current_space(self.store, pkey), first)
 
     def test_admin_reset_returns_same_session_to_chat(self):
         # 单 QQ 重置只动这个 QQ 的私聊，绝不误伤操作者当前所在群聊（2026-11-17 定稿）
@@ -155,16 +162,24 @@ class EpisodeCommandsTest(unittest.TestCase):
         self.assertEqual(current_space(self.store, self.key), group_story)
         self.assertTrue(is_story_mode(self.store, self.key, ''))
 
-    def test_ensure_migrates_once_and_session_scope(self):
-        first = ensure_space(self.store, self.key, True)
+    def test_ensure_exploration_migrates_once_and_never_creates_chapter(self):
+        # 剧情模式只是世界书增量开关：迁移旧键时不再顺手造篇章（2026-11-27 新语义）
+        self.store.set_setting('story_mode:' + self.key, '1')
         snap = snapshot_space(self.store, self.key)
-        self.assertTrue(first.startswith('story:'))
-        self.assertEqual(ensure_space(self.store, self.key, True), first)
+        self.assertEqual(ensure_exploration_space(self.store, self.key), 'chat')
+        self.assertTrue(exploration_enabled(self.store, self.key))
+        self.assertEqual(list_stories(self.store, self.key), [])
+        # 幂等：再调一次不改空间代际，也不覆盖已经写下的开关现值
+        self.assertEqual(ensure_exploration_space(self.store, self.key), 'chat')
         self.assertEqual(snapshot_space(self.store, self.key), snap)
-        pause_story(self.store, self.key)
-        self.assertEqual(ensure_space(self.store, self.key, True), 'chat')
-        second = ensure_space(self.store, message(target='888').session.as_text(), True)
-        self.assertNotEqual(first, second)
+        set_exploration(self.store, self.key, False)
+        ensure_exploration_space(self.store, self.key)
+        self.assertFalse(exploration_enabled(self.store, self.key))
+        # 停在无卡旧篇章的会话仍被归位回日常（历史留着，不生成小结）
+        legacy = new_story(self.store, self.key, '旧的无卡篇章')
+        ensure_exploration_space(self.store, self.key)
+        self.assertEqual(current_space(self.store, self.key), 'chat')
+        self.assertIn(legacy, [row['space_id'] for row in list_stories(self.store, self.key)])
 
     def test_switch_invalidates_scene_and_preserves_raw_history(self):
         self.store.add_turn(self.key, 'user', '保留别人消息', sender_id='222')
@@ -180,7 +195,7 @@ class EpisodeCommandsTest(unittest.TestCase):
         self.assertEqual(len(self.store.buffer_fetch(self.key, 0)), 1)
 
     def test_switch_rolls_back_all_settings_on_failure(self):
-        ensure_space(self.store, self.key, False)
+        ensure_exploration_space(self.store, self.key)
         before = snapshot_space(self.store, self.key)
         self.store.set_setting('scene:' + self.key, 'survive')
         original = self.store.set_setting
@@ -211,6 +226,7 @@ class EpisodeCommandsTest(unittest.TestCase):
 
 GROUP_STORY_DENY = ('群里的剧情篇章是大家共用的，要群管或骰主才能开启、切换或暂停哦～'
                     '想一个人开新篇章的话，可以私聊我试试。')
+IMMERSION_GROUP_DENY = '沉浸模式目前只支持私聊哦～想演一段只属于我们的故事，私聊我试试吧。'
 
 
 class StoryCommandPermissionTest(unittest.TestCase):
@@ -223,7 +239,7 @@ class StoryCommandPermissionTest(unittest.TestCase):
         self.is_master = False
         self.is_admin = False
         self.runtime = types.SimpleNamespace(
-            store=self.store, config={},
+            store=self.store, config={'card_image_enabled': False},
             worldbook=types.SimpleNamespace(entries=[]),
             permissions=types.SimpleNamespace(is_master=lambda msg: self.is_master,
                                               is_group_admin=lambda msg: self.is_admin),
@@ -252,8 +268,10 @@ class StoryCommandPermissionTest(unittest.TestCase):
         self.assertNotEqual(current_space(self.store, self.group_key), 'chat')
         self.is_admin = False
         self.is_master = True
-        self.assertIn('已切回日常', self.send(message('剧情模式关')))
-        self.assertEqual(current_space(self.store, self.group_key), 'chat')
+        self.assertIn('世界书恢复日常注入上限', self.send(message('剧情模式关')))
+        # 关剧情模式只改注入开关，篇章由「沉浸模式关」负责停（2026-11-27 新语义）
+        self.assertNotEqual(current_space(self.store, self.group_key), 'chat')
+        self.assertIn(IMMERSION_GROUP_DENY, self.send(message('沉浸模式关')))
 
     def test_plain_member_can_read_group_story_commands(self):
         for cmd in ('剧情篇章', '剧情模式', '世界书状态'):
@@ -264,7 +282,10 @@ class StoryCommandPermissionTest(unittest.TestCase):
         self.assertIn('已新开', self.send(private_message('新建剧情 只有我看')))
         pkey = private_message().session.as_text()
         self.assertNotEqual(current_space(self.store, pkey), 'chat')
-        self.assertIn('已切回日常', self.send(private_message('剧情模式关')))
+        self.assertIn('世界书恢复日常注入上限', self.send(private_message('剧情模式关')))
+        # 私聊里剧情模式关也不停篇章：停篇章是「沉浸模式关」的事
+        self.assertNotEqual(current_space(self.store, pkey), 'chat')
+        self.send(private_message('沉浸模式关'))
         self.assertEqual(current_space(self.store, pkey), 'chat')
         self.assertIn('已新开', self.send(private_message('重开剧情 再来一遍')))
 
@@ -292,7 +313,7 @@ class StoryIsolationTest(unittest.TestCase):
         self.assertNotEqual(current_space(self.store, pkey), 'chat')
         # 用户级遗留键不会再让群聊跟着变剧情
         self.assertFalse(is_story_mode(self.store, gkey, '10001'))
-        ensure_space(self.store, gkey, is_story_mode(self.store, gkey, ''))
+        ensure_exploration_space(self.store, gkey)
         self.assertEqual(current_space(self.store, gkey), 'chat')
         self.assertEqual(list_stories(self.store, gkey), [])
         # Runtime 的冻结入口同样只读本会话自己的开关
@@ -311,7 +332,7 @@ class StoryIsolationTest(unittest.TestCase):
         pkey = private_message(uid='20001').session.as_text()
         self.assertEqual(current_space(self.store, pkey), 'chat')
         self.assertFalse(is_story_mode(self.store, pkey, '20001'))
-        ensure_space(self.store, pkey, is_story_mode(self.store, pkey, ''))
+        ensure_exploration_space(self.store, pkey)
         self.assertEqual(current_space(self.store, pkey), 'chat')
         self.assertEqual(list_stories(self.store, pkey), [])
 
@@ -361,7 +382,7 @@ class ReadOnlyStoryCommandTest(unittest.TestCase):
         self.store = SQLiteStore(os.path.join(self.tmp.name, 'test.sqlite3'))
         self.replies = []
         self.runtime = types.SimpleNamespace(
-            store=self.store, config={},
+            store=self.store, config={'card_image_enabled': False},
             worldbook=types.SimpleNamespace(entries=[]),
             permissions=types.SimpleNamespace(is_master=lambda msg: False, is_group_admin=lambda msg: True),
             reply=lambda msg, text: self.replies.append(text),
@@ -382,10 +403,12 @@ class ReadOnlyStoryCommandTest(unittest.TestCase):
     def test_status_reports_story_space_even_without_flag(self):
         key = message(target='99998').session.as_text()
         new_story(self.store, key, '雨夜')
-        self.store.set_setting('story_mode:' + key, '')
+        set_exploration(self.store, key, False)
         out = self.router._cmd_story_mode_status(message(target='99998'))
-        self.assertIn('当前记忆空间：雨夜', out)
-        self.assertIn('当前状态：开启', out)
+        # 只读报告当前空间（不迁移、不切空间），并说明它还没升成沉浸
+        self.assertIn('当前记忆空间：雨夜（早先的普通篇章', out)
+        self.assertIn('当前状态：关闭', out)
+        self.assertTrue(current_space(self.store, key).startswith('story:'))
 
 
 class StoryModeAdminCommandTest(unittest.TestCase):
@@ -396,7 +419,7 @@ class StoryModeAdminCommandTest(unittest.TestCase):
         self.store = SQLiteStore(os.path.join(self.tmp.name, 'test.sqlite3'))
         self.replies = []
         self.runtime = types.SimpleNamespace(
-            store=self.store, config={},
+            store=self.store, config={'card_image_enabled': False},
             permissions=types.SimpleNamespace(is_master=lambda msg: True, is_group_admin=lambda msg: True),
             reply=lambda msg, text: self.replies.append(text),
         )
@@ -433,7 +456,7 @@ class StoryModeAdminCommandTest(unittest.TestCase):
         set_story_mode(self.store, self.group_key, '999', True)
         self.store.set_setting('story_mode_user:10001', '1')
         out = self.send(message('剧情模式重置 10001', target='777'))
-        self.assertIn('已重置 QQ 10001 的私聊剧情模式（1 个私聊会话已回到日常模式）', out)
+        self.assertIn('已重置 QQ 10001 的私聊剧情模式', out)
         self.assertEqual(current_space(self.store, self.private_key), 'chat')
         self.assertFalse(is_story_mode(self.store, self.private_key, ''))
         self.assertEqual(self.store.get_setting('story_mode_user:10001'), '')

@@ -1,0 +1,16 @@
+# 仓库内一律 LF，检出到工作区也是 LF（不论 Windows 的 core.autocrlf 怎么设）。
+# 没有这个文件时，git 每次都会报 "LF will be replaced by CRLF"，不同机器/智能体检出的行尾还会不一样，diff 里全是噪音。
+* text=auto eol=lf
+
+# 二进制：不做任何换行转换，也不参与文本 diff
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.wav binary
+*.mp3 binary
+*.opk binary
+*.zip binary
+*.sqlite3 binary
+*.db binary

@@ -1,42 +1,65 @@
 # 歌伊生图（v2.16.0 原型 → v2.17.0 接入运行时，2026-11-22）
 
-**状态：v2.17.0 已接入运行时，默认关闭**（`image_gen_enabled=false`）。画面生成在 `imagegen/`，接入层在 `runtime/image_service.py`，验收工具 `tools/probe_imagegen.py`。
+**状态：运行时已接入 NovelAI V5，默认关闭**（`image_gen_enabled=false`）。默认模型为 V5 Full，可切换 V5 Curated；V4.5 Full 保留兼容。画面生成在 `imagegen/`，接入层在 `runtime/image_service.py`，验收工具 `tools/probe_imagegen.py`。
 
 ## 骰主定下的口径（2026-11-22）
 
 - 画面里有歌伊就**必须**带参考图生图以保证角色一致，积分消耗不计较；外观交给 **NovelAI 精确参考**（Character Reference），
-  避免把修女服换成常规款式。三款立绘：`standard` 标准修女服 / `travel` 出行服 / `ceremony` 典礼礼服（`data/portraits/*.jpg`，由原图缩到 ≤1024×1536）。
+  避免把修女服换成常规款式。四款立绘：`standard` 标准修女服 / `travel` 出行服 / `ceremony` 典礼礼服 / `casual` 蓝白连衣裙常服（`data/portraits/*.jpg`，由原图缩到 ≤1024×1536）。
 - 提示词**不用固定词表**，靠提示词约束 + 本地硬规则兜底；歌伊不是很公开，风险管控适度。
 - 尺度基本健全，可按好感度放行带一点私密感的居家衣着，但不超过大众级审核界限；额度主要由赞助控制（尚未实现）。
 
 ## 结构
 
 ```
-Situation(此刻的处境) ──► PromptWriter(前台模型, kind=image_prompt) ──► ScenePlan(JSON)
+Situation(此刻的处境) ──► PromptWriter(后台模型, kind=image_prompt) ──► ScenePlan(JSON)
                               │ validate(本地硬规则，不过带原因重写一次，仍不过 → 不画)
                               ▼
-                      assemble(画师串 + rating + 1girl,solo + 锚点 + 服装改动 + 画面；负面词按分级加固)
+                      assemble(画师串 + rating + 明确的临时换装 + 画面；负面词按分级加固)
                               ▼
-                  NaiClient.generate(+ 对应立绘做精确参考) ──► PNG
+                  NaiClient.generate(+ V5 Full/Curated 与角色、画风、服装组合精确参考) ──► PNG
 ```
 
 - `situation.py`：`Situation`（时间、作息、阶段、心情、状态纸条、最近对话、她刚说的话、今天的小事、对方点名的画面）+ `from_sqlite`（只读取线上真实处境，评估用）。
 - `prompt_writer.py`：`SYSTEM_PROMPT`（画面导演）、`parse_plan` / `validate` / `assemble` / `PromptWriter`。输出 JSON：
   `decline`（超出阶段的点名 → 用歌伊口吻婉拒，不画）、`outfit_ref`（选哪款立绘）、`outfit_note`（**只有真换了衣服才写**）、`rating`、`shape`、`prompt`、`negative`、`scene_cn`。
-- `portraits.py`：三款立绘、适用场景描述、**锚点标签**（见下）。
-- `client.py`：积分站开放接口客户端，移植自 NovelAIPainterV8 v8.1.0（`/v1/ai/generate-image` + `director_reference_*`，参考图先贴黑底画布，POST 不重放，连接失败才换备用域名 `api.huamio.vip`）。
+- `portraits.py`：四款立绘与适用场景。
+- `client.py`：积分站开放接口客户端，移植自 NovelAIPainterV8（`/v1/ai/generate-image` + `director_reference_*`，参考图先贴黑底画布，POST 不重放，连接失败才换备用域名）。
+  支持 `nai-diffusion-5-full`、`nai-diffusion-5-curated`，以及兼容选项 `nai-diffusion-4-5-full`；V5 的角色、画风、服装参考可以同请求组合，`outfit` 映射为 API 的 `costume` 类型，V4.5 继续使用旧 fidelity 语义。
   不读写任何密钥文件，token 由调用方传入。
-- 网关：`providers/llm_gateway.FOREGROUND_KINDS` 新增 `image_prompt`（前台通道，与聊天同组渠道）。
+- `image_prompt` 走后台模型渠道组，按后台排序和故障转移配置选用渠道。已有后台渠道无需补配调用类型。
+- 画面导演模板只描述写词任务，分级和内容规则由计划校验处理。
+
+## 画风选择
+
+| 编号 | 画风 |
+|---|---|
+| 1 | 高饱和 |
+| 2 | 图鉴 09 |
+| 3 | 社区 A |
+
+发「歌伊自拍 1」或「歌伊画图 2 在窗边喝茶」可为本次请求选画风。自拍也接受「歌伊自拍1」。省略编号时使用当前默认画风。
+
+## 模型与组合参考
+
+- 默认模型：`nai-diffusion-5-full`；调试台「歌伊生图」的 `image_gen_model` 支持 V5 Full、V5 Curated 和 V4.5 Full 兼容选项。
+- 画面导演可以在休息日、闲逛、茶歇等轻松场景选用 `casual`。缺少常服图时回退到标准修女服。无上下文的自拍仍选标准款。
+- 角色始终采用 `outfit_ref` 对应的 `data/portraits/` 立绘。可选 `image_style_reference` 与 `image_outfit_reference` 也填写该目录下文件名，允许与角色参考同时提交；V5 角色参考使用最高强度 5；可选画风和服装参考保持 1。V4.5 兼容模式的角色参考强度为 1。
+- 人物身份、外貌、体型、饰品和立绘服装全部由精确参考提供。提示词写动作、表情、构图、场景和画风。
+- `outfit_note` 非空代表情境明确的临时换装，此时省略配置的服装参考，避免它与明确换装要求冲突。V5 服装参考由客户端映射到 API 的 `costume` 描述；V4.5 仍按旧 character reference 兼容处理。
+- 角色与画风参考仍参与图像生成的实际积分计费，模型选择不会改变 quota 记账规则；验收出图前使用 `tools/probe_imagegen.py --dry` 先看提示词与组合配置。
 
 ## 本地硬规则（`validate`）
 
 - **硬禁止**（任何阶段）：裸体/露点/性相关词/未成年向标签（loli、shota、child…）。
 - **现代物件**：手机、电脑、屏幕、相机、selfie ——她的世界没有；点名「自拍」写成面向镜头的近景，点名「拿手机刷微信」被改写成「读信」。
 - **按阶段分档**：≤3 只能 `general`、日常衣着；4（心动）起允许 `sensitive` 档的睡裙/泳装/吊带；5（特别的人）起允许内衣款睡衣一类（词表见 `_TIER_*`）。
-  带私密感的衣着必须标 `sensitive`；`rating:` 标签、画师串、人数占位都由代码加，不让模型写。
-- 负面词：`general` 加 `nsfw, nude, nipples`，`sensitive` 再加 `explicit, genitalia`；另加漂移负面 `pointy ears, elf ears, beret`。
+  带私密感的衣着必须标 `sensitive`；`rating:` 标签和画师串由代码加，不让模型写。
+- 负面词采用画面导演给出的额外词和通用画质词。分级继续写入 `rating:` 标签。
 
 ## 实测（2026-11-22，gemini-3.8-flash low 写词 + NAI V4.5 Full 精确参考，832×1216）
+
+以下记录为 V4.5 历史对照，当时使用的文字锚点已移除。
 
 10 个手写处境，9 张出图（1 条越界点名被婉拒）。**每张 5 积分**（2698→2653），写词 5~10s、出图 11~15s，单张总耗时约 20~25s。
 
@@ -60,15 +83,15 @@ python newGeYi/tools/probe_imagegen.py --only 3,6 --out 目录   # 出图（每�
 python newGeYi/tools/probe_imagegen.py --live-session <会话键> --live-request "想看看你现在的样子"   # 读线上真实处境（只读）
 ```
 
-写词用线上 config 里的 `main-chat` 单渠道（去掉故障转移），出图 token 默认读 NovelAIPainterV9 的 `api_keys.json`（只读，不复制、不打印）。
+写词默认沿用后台模型组，可用 `--provider` 指定单条后台渠道。出图 token 默认从画图插件的配置读取。
 
 ## 运行时接入（v2.17.0）
 
 | 项 | 规则 |
 |---|---|
-| 触发 | 私聊/群聊「歌伊自拍」「歌伊画图 <画面>」；「歌伊画图额度」查用量（`runtime/image_service.parse_command`，要求指令后跟空格/冒号，「歌伊画画好看吗」不会误触） |
-| 资格 | 仅赞助者：二档 5 张/天、一档 3 张/天（`image_daily_quota_tier2/tier1`），到期失效（经 `sponsors.tier_of`）；骰主不限；非赞助者友好提示、不扣额度 |
-| 计数 | 按本地日期、按人（QQ 号），群聊私聊共用；先占位后生图，失败/婉拒/发送被拒退回（`imagegen/quota.py`） |
+| 触发 | 私聊/群聊「歌伊自拍」「歌伊画图 <画面>」；「歌伊画图额度」查用量（指令参数由登记表处理，「歌伊画画好看吗」不会误触） |
+| 资格 | 仅赞助者：每周额度，二档/一档默认都是 40 张/周（`image_weekly_quota_tier2/tier1`，周一零点重置），到期失效（经 `sponsors.tier_of`）；骰主不限；非赞助者友好提示、不扣额度 |
+| 计数 | 用户额度按本地周（周一起算）、主动配图按本地日期，都按人（QQ 号），群聊私聊共用；先占位后生图，失败/婉拒/发送被拒退回（`imagegen/quota.py`） |
 | 歌伊主动 | 周期性主动私聊发出后按 `image_proactive_chance`（0.35）带一张日常图；不占用户额度；每人每天最多 `image_proactive_daily_per_user`（1）；失败/婉拒静默；默认关 |
 | 尺度 | 群聊阶段按 3 封顶（只出普通级）；主动配图按 3 封顶；私聊按真实阶段（豁免者按 4）；内衣款默认不画（`image_allow_intimate=false`） |
 | 并发 | 独立线程池（`image_max_concurrent` 2），排队上限 `image_max_pending` 6，同一人同时一张，冷却 `image_user_cooldown_seconds` 20 秒；睡着/静默期不接 |
@@ -81,4 +104,4 @@ python newGeYi/tools/probe_imagegen.py --live-session <会话键> --live-request
 - 旁白配图 / 升段 CG 收藏等入口；
 - 全站日上限与积分余额兜底（`/v1/user/subscription` 能读到 `remainingPoints`，积分低于阈值自动停）；
 - 发送前的视觉审核（阶段 ≥4 的私密感衣着）、图库预渲染；
-- 「歌伊画图」不支持用户自带参考图/指定画师（刻意不开放，画风与角色一致性由代码控制）。
+- 用户自带参考图及自定义画师串。

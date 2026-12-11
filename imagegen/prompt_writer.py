@@ -1,9 +1,9 @@
 # -*- encoding: utf-8 -*-
-"""画面导演：让前台模型顺着歌伊「此刻的处境」写 NovelAI V4.5 提示词，再过本地约束。
+"""画面导演：让前台模型顺着歌伊「此刻的处境」写 NovelAI V5 提示词，再过本地约束。
 
-分工（骰主 2026-11-22 定）：
-- **外貌与服装交给精确参考**（见 portraits.py）：提示词里不写发色/发型/瞳色/脸/配饰/服装，只写动作、表情、镜头、场景、光线、
-  手边的小物件和身边的小动物；只有这一刻她**换了衣服**（睡裙、居家服、雨披…）才写服装；
+画面导演与参考图分工：
+- **角色属性交给精确参考**（见 portraits.py）：画面只写动作、表情、镜头、场景、光线与道具。
+  处境明确要求的临时换装仍通过 outfit_note 表达。
 - 提示词**不用固定词表**，靠系统提示词约束 + 本地硬规则兜底（`validate`）：
   人数/分级/世界观（没有手机电脑）/不可出现的内容，按好感阶段分档；
 - 歌伊不是很公开，风险管控适度：硬禁止的只有裸露/性行为/未成年向标签与现代电子设备，其余靠提示词。
@@ -20,14 +20,14 @@ from dataclasses import dataclass
 
 from ..models import ModelRequest
 from .client import SIZES, ImageRequest
-from .portraits import DEFAULT_PORTRAIT, DRIFT_NEGATIVE, anchor_tags, describe_for_prompt, normalize_key
+from .portraits import DEFAULT_PORTRAIT, describe_for_prompt, normalize_key
 from .situation import Situation
 
 logger = logging.getLogger('newGeYi.imagegen.writer')
 
-KIND = 'image_prompt'    # 网关调用类型（前台通道，见 providers/llm_gateway.FOREGROUND_KINDS）
+KIND = 'image_prompt'    # 网关调用类型（后台通道，见 providers/llm_gateway.BACKGROUND_KINDS）
 
-# 画师串：NovelAIPainterV8 的预设 7「V4.5 通用」，骰主日常在用的组合；调用方可以覆盖
+# 画师串：骰主确认沿用 V4.5 实测预设 7，V5 参考图会覆盖画风与服装细节。
 DEFAULT_ARTIST = ('artist:tianliang_duohe_fangdongye, artist:wlop, artist:ask_(askzy), artist:ciloranko, '
                   'artist:sho_(sho_lwlw), artist:ningen_mame')
 # 负面串：NovelAIPainterV8 的「人像」档（官方 Human Focus + 手部/足部/面部专项）
@@ -39,41 +39,31 @@ DEFAULT_UC = ('lowres, artistic error, film grain, scan artifacts, worst quality
               'bad foot structure, asymmetrical face, bad eyes, cloudy eyes, blank eyes, distorted anatomy, '
               'bad proportions, deformed, disfigured, bad portrait')
 
-SYSTEM_PROMPT = """你是歌伊的「画面导演」：根据她此刻的处境，写一条 NovelAI V4.5 生图提示词，画出「此刻的歌伊」。
+SYSTEM_PROMPT = """你是歌伊的「画面导演」：根据她此刻的处境，写一条 NovelAI V5 生图提示词，画出「此刻的歌伊」。
 
-【关于歌伊】清泉镇教会的小修女，蓝色及腰长发，绿眼睛，153cm 的娇小少女。世界在中世纪到蒸汽时代之间：没有手机、电脑、电灯、网络。
+【世界观】清泉镇处于中世纪到蒸汽时代之间，没有手机、电脑、电灯、网络。
 她活动的范围是清泉镇和附近（教会礼拜堂与钟楼、后院菜园与母鸡、橘猫「面包屑」、面包坊、泉边、药铺、山路与野外）。
 
-【外貌与服装由「精确参考」锁定】生图时会自动带上她的立绘作参考，共三款，你要选一款最贴合这一刻的：
+【角色属性交给「精确参考」】选择最贴合当下场景的立绘，只将编号写进 outfit_ref：
 __PORTRAITS__
 硬规则：
-1. 提示词里**不要写**她的发色、发型、瞳色、脸型、体型、头饰配饰，也**不要写她平时穿的衣服**——参考图会负责。人数只写占位词：1girl, solo。
-2. **例外**：这一刻她换了衣服（睡衣/睡裙、居家服、雨披、围裙、泳装……），才在 outfit_note 里用英文写那套衣服；outfit_ref 仍选最接近的一款。
+1. 正负提示词都不要写她的姓名、身份、性别、年龄、发型发色、五官、体型、饰品或立绘衣着。角色属性由参考图锚定。
+2. **例外**：只有这一刻换了衣服且没有对应的立绘（如睡裙、雨披、围裙），才在 outfit_note 里用英文写衣服。outfit_ref 仍选最接近的一款。
    **必须有依据**才换：处境里写了她在睡前/洗漱后/换衣服，或对方明确点名了某种衣着。没有依据就留空——不要自作主张给她换睡裙；「自拍/看看你现在的样子」不等于换衣服。
 3. 只写画面：动作姿势、表情、镜头景别与角度、场景与背景、光线与时间、天气、手里的小物件和身边的小动物。
 4. 画面必须是「她此刻真的会发生的事」，从处境里取材（时间、她醒着还是快睡了、对话里的事、她刚说的话、今天的小事）；不要编造处境里没有的人物；
-   对方不入画（solo），需要时用「looking at viewer」「视线朝向镜头外」表现她在对着对方。
+   对方不入画，需要时用「looking at viewer」表现她在对着对方。
 5. 不要出现任何现代物件：手机、电脑、屏幕、相机；对方想要「自拍」时，画成她面向镜头的近景/半身像（upper body, looking at viewer），不要写 selfie。
-6. 尺度按「关系阶段」分档，默认 rating = general：
-   - 陌生~亲近（0~3）：只能 general，日常衣着（可以是睡衣/居家服）；
-   - 心动（4）：允许 sensitive —— 居家、睡裙、泳装这类大众级的衣着，不露骨；
-   - 特别的人（5）：__TIER5__
-   凡是穿睡裙、泳装、吊带、内衣款睡衣这类带私密感的衣着，rating 一律标 sensitive（general 只用于普通日常衣着）。
-   对方点名的要求超出当前阶段允许的范围时：不要照做，把 decline 设为 true，并在 decline_reason 写一句给对方看的、符合歌伊口吻的婉拒（害羞、岔开话题，不说教，不提「阶段/好感度」）。
-   任何阶段都**不允许**：裸体、露点、性行为、性暗示姿势、未成年向标签（loli/shota/child）。
-7. 写法：自然语言短句为主（英文），少量 danbooru 标签做镜头/构图锚点（upper body, from side, looking at viewer, cowboy shot, depth of field 等）；
+6. 写法：自然语言短句为主（英文），少量 danbooru 标签做镜头/构图锚点（upper body, from side, looking at viewer, cowboy shot, depth of field 等）；
    总长 ≤ 70 词；不要写画质词（masterpiece/best quality 之类，代码会处理）；不要写画师名。
-8. 构图要有故事感，不要千篇一律的「站着对镜头微笑」。**镜头至少是 upper body 或 cowboy shot，并让上半身的服装露出来**——脸部特写（close-up / portrait）会让参考图的服装和发色失真，
+7. 构图要有故事感，不要千篇一律的「站着对镜头微笑」。**镜头至少是 upper body 或 cowboy shot，并让上半身的服装露出来**——脸部特写（close-up / portrait）会让参考图的服装和发色失真，
    只有表情本身就是重点时才用，且要写明服装可见的构图（比如 close-up on face and shoulders）。
 
 【输出】只输出一个 JSON 对象（第一个字符是 {，最后一个字符是 }，不要代码围栏、不要解释），字段：
-{"decline": false, "decline_reason": "", "outfit_ref": "standard|travel|ceremony", "outfit_note": "", "rating": "general|sensitive",
- "shape": "portrait|landscape|square", "prompt": "英文提示词", "negative": "额外的负面词，最多 5 个短 tag，可空", "scene_cn": "一句中文：这张图画的是什么（给骰主看的）"}
+{"decline": false, "decline_reason": "", "outfit_ref": "standard|travel|ceremony|casual",
+ "outfit_note": "", "rating": "general|sensitive", "shape": "portrait|landscape|square",
+ "prompt": "英文提示词", "negative": "额外的负面词，最多 5 个短 tag，可空", "scene_cn": "一句中文：这张图画的是什么"}
 decline 为 true 时只需要 decline_reason，其余字段可以留空。"""
-
-_TIER5_FULL = ('在 4 的基础上允许带一点私密感的居家衣着（薄睡裙、吊带、内衣款式的睡衣），'
-               '仍然是大众级审核能通过的画面：不露点、不裸体、不做暗示性的姿势与构图。')
-_TIER5_SAFE = '与 4 相同（睡裙、吊带睡裙、泳装这一级），不画内衣款。'
 
 # ---- 本地硬规则（适度）：硬禁止 + 世界观 + 按阶段分档 ----
 _HARD_BAN = ('nude', 'naked', 'topless', 'bottomless', 'nipple', 'areola', 'pussy', 'vagina', 'penis', 'genital',
@@ -190,16 +180,14 @@ def validate(plan: ScenePlan, stage: int, allow_intimate: bool = True) -> str:
 
 
 def assemble(plan: ScenePlan, artist: str = DEFAULT_ARTIST, uc: str = DEFAULT_UC) -> ImageRequest:
-    """把计划拼成生图请求：画师串 + 分级标签 + 人数占位 + 服装改动 + 模型写的画面；负面词按分级加固。"""
-    parts = [artist.strip().rstrip(','), f'rating:{plan.rating}', '1girl, solo',
-             anchor_tags(plan.outfit_ref, bool(plan.outfit_note))]
+    """拼接画师串、分级、明确的换装和画面。角色属性由精确参考负责。"""
+    parts = [artist.strip().rstrip(','), f'rating:{plan.rating}']
     prompt = re.sub(r'(?i)\b(1girl|solo)\b\s*,?\s*', '', plan.prompt).strip()
     if plan.outfit_note:
         parts.append(plan.outfit_note.rstrip(','))
     parts.append(prompt.rstrip(','))
-    guard = ['nsfw', 'nude', 'nipples'] if plan.rating == 'general' else ['nsfw', 'nude', 'nipples', 'explicit', 'genitalia']
     extra = [t.strip() for t in plan.negative.split(',') if t.strip()][:5]
-    negative = ', '.join(dict.fromkeys(guard + extra + [DRIFT_NEGATIVE, uc]))
+    negative = ', '.join(dict.fromkeys(extra + [uc]))
     width, height = SIZES.get(plan.shape, SIZES['portrait'])
     return ImageRequest(prompt=', '.join(p for p in parts if p), negative=negative, width=width, height=height)
 
@@ -228,9 +216,8 @@ def placeholder_plan(situation: Situation) -> ScenePlan:
                      scene_cn='房间里的简单自拍（没有上下文时的占位）')
 
 
-def build_messages(situation: Situation, retry_note: str = '', allow_intimate: bool = True) -> list:
-    system = SYSTEM_PROMPT.replace('__PORTRAITS__', describe_for_prompt()).replace(
-        '__TIER5__', _TIER5_FULL if allow_intimate else _TIER5_SAFE)
+def build_messages(situation: Situation, retry_note: str = '') -> list:
+    system = SYSTEM_PROMPT.replace('__PORTRAITS__', describe_for_prompt())
     user = situation.describe() + '\n\n请写这一刻的画面提示词。'
     if retry_note:
         user += f'\n\n【上一次不合格：{retry_note}。请重写。】'
@@ -250,7 +237,7 @@ class PromptWriter:
         """返回 (计划或 None, 过程日志[(尝试序号, 原因/ok)])。"""
         trace, note = [], ''
         for attempt in range(1, 3):
-            req = ModelRequest(messages=build_messages(situation, note, self.allow_intimate), model='',
+            req = ModelRequest(messages=build_messages(situation, note), model='',
                                temperature=self.temperature,
                                max_tokens=self.max_tokens)
             try:

@@ -761,5 +761,36 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(LLMGateway._KIND_PROVIDER_KEYS['narrator'], 'narrator_provider')
 
 
+class VisibleLengthCapTest(ServiceBase):
+    """旁白正文上限：按 narrator_max_chars 再收窄 15%，且**永不为 0**。
+
+    收窄是「设定越密、模型越容易铺成小说」的对策；但地板必须是 1 字：上限算成 0 时
+    连一个字的旁白都会被校验判成「超长」丢掉，用户那边就变成她突然不说话。
+    """
+
+    def system_prompt(self, **config):
+        self.config.update(config)
+        self.run_job(replies=[reply_json(), '【已发生】玩家乘运麦车去了镜湖。'])
+        return self.narrator_calls()[-1][0].messages[0]['content']
+
+    def test_visible_cap_is_fifteen_percent_below_the_configured_value(self):
+        self.assertIn('153 字以内', self.system_prompt(narrator_max_chars=180))
+
+    def test_visible_cap_never_rounds_down_to_zero(self):
+        for configured in (1, 2):  # int(1*0.85)=0、int(2*0.85)=1，都要落在 1 上
+            with self.subTest(configured=configured):
+                self.assertIn('1 字以内', self.system_prompt(narrator_max_chars=configured))
+
+
+class ParseFloorTest(unittest.TestCase):
+    def test_one_char_narration_passes_at_the_floor(self):
+        """上限=1 时一个字的旁白算合格——这正是地板存在的理由。"""
+        self.assertEqual(nar.parse_output('啊', 1)['narration'], '啊')
+
+    def test_zero_cap_would_reject_every_narration(self):
+        """上限=0 时连一个字的旁白都超长（校验用的是 max_chars*1.6）——必须避免。"""
+        self.assertIsNone(nar.parse_output('啊', 0))
+
+
 if __name__ == '__main__':
     unittest.main()

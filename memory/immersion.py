@@ -19,7 +19,7 @@ import json
 import re
 import time
 
-from .spaces import current_space
+from .spaces import current_space, list_stories
 
 CARD_PREFIX = 'immersion.card:'
 
@@ -28,7 +28,7 @@ FIELDS: dict[str, tuple[str, str, int]] = {
     'role': ('角色', '对方扮演的角色', 200),
     'scene': ('场景', '当前场景', 240),
     'relation': ('关系', '故事里你们的关系', 160),
-    'promise': ('约定', '已有的约定/开场', 200),
+    'promise': ('开场约定', '已有的约定/开场', 200),
 }
 FIELD_ORDER = ('role', 'scene', 'relation', 'promise')
 # 玩家指令 → 字段键（commands.py 用）
@@ -95,6 +95,31 @@ def create_card(store, session_key: str, space_id: str) -> dict:
     return card
 
 
+def mounted_chapters(store, session_key: str) -> list[dict]:
+    """带设定卡的篇章（列表顺序，最新的在后），供续接优先、提醒判定和列表标注用。"""
+    return [row for row in list_stories(store, session_key) if get_card(store, session_key, row['space_id'])]
+
+
+def upgrade_chapter(store, session_key: str, space_id: str) -> dict:
+    """把一篇旧的无卡篇章升成沉浸篇章：沿用原 ID、历史、编号，只补一张空设定卡。
+
+    只该在玩家明确选中这一篇续接时调用；没选中就不动它（旧篇章可以永远只是普通篇章）。
+    """
+    if not any(row['space_id'] == space_id for row in list_stories(store, session_key)):
+        raise CardError('这一篇不在当前会话的篇章列表里')
+    return create_card(store, session_key, space_id)
+
+
+def active_chapter(store, session_key: str) -> str:
+    """当前挂在沉浸里的篇章 ID；不在沉浸篇章里返回空串。
+
+    「暂停」只是把会话切回日常，设定卡仍挂在原篇章上，所以暂停期间这里仍然是空的
+    ——它回答的是「此刻是不是正在演」，不是「有没有开过篇章」。
+    """
+    space = current_space(store, session_key)
+    return space if get_card(store, session_key, space) is not None else ''
+
+
 def fields_of(card: dict | None) -> dict[str, str]:
     raw = (card or {}).get('fields')
     if not isinstance(raw, dict):
@@ -151,7 +176,8 @@ IMMERSION_CLAUSE = (
     '- 你仍然是歌伊本人：性格、说话习惯和见识都不变，故事里的你不是另一个人。\n'
     '- 亲昵程度仍受上面【此刻你与对方的关系】约束：故事里即使设定成恋人，你的言行也不超过那里写的阶段。'
     '对方推进得更快时，用害羞、愣住、转场、岔开话题带过，让故事继续，不要跳出故事解释规则。\n'
-    '- 可以比平时多展开一点眼前的场景和你的感受（依然是口语，不要长篇大论）。眼前这一小块场景里的普通细节'
+    '- 简短点出一个眼前细节或感受，每轮只推进一个情节节拍，别一次铺满场景、也别把话拉长。'
+    '眼前这一小块场景里的普通细节'
     '（街景、天气、路人、小店、饭菜）可以顺势补充；但国家、城邦、地图版图、历史、组织高层这类世界设定，'
     '仍只能用【人物档案】和【世界书资料】里写明的。\n'
     '- 清泉镇一带之外的远方，你去不了：按你的身份自然婉拒'

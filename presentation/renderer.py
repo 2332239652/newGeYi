@@ -110,8 +110,7 @@ VOICE_TAG_RE = re.compile(
     r'[\[【［]\s*(?:VOICE|语音|voice)\s*[:：]\s*(?:(?P<emotion>[^|\]】］]+)\s*\|\s*)?(?P<text>[^\]】］]+)[\]】］]',
     re.I,
 )
-# 自我保护：模型判断「这个群我待不下去」时可以退场。
-# 允许几种写法，防止模型换了个词就整条漏进群里（[REST] 后面没有原因也算触发）。
+# 自我保护：模型判断「这个群我待不下去」时可以退场；允许几种写法，换个词也不许整条漏进群里。
 REST_TAG_RE = re.compile(
     r'[\[【［]\s*(?:REST|rest|休息|回避)\s*(?:[:：]\s*)?([^\]】］]*)[\]】］]',
     re.I,
@@ -207,55 +206,6 @@ def audit_reply(text: str) -> str:
     return ''
 
 
-# ===== 神职头衔削弱（2026-11 新增，防 QQ 内容风控）=====
-# 为什么要这一层：v2.9.0 世界书上线后她身边全是教会设定，跟人玩「封官过家家」时
-# 开始自称「本教皇」「本大主教」，还顺手给别人封大主教。
-# 线上实测（turns 表 715 条回复）：自称神职高位 44 条 = 6.2%，且集中在同一分钟连发十几条。
-# 「自称宗教领袖」是 QQ 内容风控最敏感的一类，成串命中后果不可逆——消息发出去就收不回来。
-#
-# 口径（很重要）：**只削头衔，不删背景**。修女、教会、祈祷、礼拜堂、净化术是她的职业和
-# 住处，一个字都不动；教皇／大主教／主教／圣女／祭司／先知这几个「位置」才是问题。
-# 她想过家家的瘾照样过——换成世俗头衔（本队长／本店长／本大魔王）风控不管。
-#
-# 为什么是替换而不是整条不发：这条只是玩梗过火，不是错误输出。
-# 整条砍掉的代价是她突然不说话（用户那边看起来像坏了），替换之后语义还在，
-# 而且「本大主教」→「本小姐」的中二感一点没丢。
-#
-# 顺序有讲究：`大主教大人` 包含 `主教大人`，必须长的在前，否则会替成「大大人」。
-RELIGION_SELF_TITLE = (
-    ('本大主教', '本小姐'),
-    ('本教皇', '本小姐'),
-    ('本主教', '本小姐'),
-    ('本圣女', '本小姐'),
-    ('本祭司', '本小姐'),
-    ('本先知', '本小姐'),
-)
-RELIGION_ADDRESS_TITLE = (
-    ('大主教大人', '大人'),
-    ('教皇大人', '大人'),
-    ('主教大人', '大人'),
-    ('圣女大人', '大人'),
-    ('祭司大人', '大人'),
-)
-
-
-def sanitize_religion(text: str) -> tuple[str, int]:
-    """把「自称神职高位」换掉，返回 (新文本, 替换处数)。
-
-    只处理她**自称**和**称呼对方**这两种明确形态；修女／教会／祈祷这些背景词一律不动
-    ——那是她的职业与住处，去掉就不是歌伊了。
-    """
-    if not text:
-        return text, 0
-    hits = 0
-    for pattern, replacement in RELIGION_SELF_TITLE + RELIGION_ADDRESS_TITLE:
-        count = text.count(pattern)
-        if count:
-            text = text.replace(pattern, replacement)
-            hits += count
-    return text, hits
-
-
 # ===== 「把写稿备忘当台词发出去」检测（2026-11-01 线上实测）=====
 # 小群 1894435455，一条 B 站愚人节剧情视频触发的**主动搭话**，模型把写给自己的提纲整段发了出去：
 #
@@ -281,8 +231,7 @@ PLAN_LABEL_RE = re.compile(
     r'|回复策略|拟定回复|拟定|草稿|写作要点|输出要求)'
     r'[*_]{0,2}[ \t]*[:：]'
 )
-# 「作为歌伊，可以/应该…」是写给自己的指令口吻。她平时自称「人家/我」，
-# 不会用第三人称给自己派活——单独成句时也是同一类泄露。
+# 「作为歌伊，可以/应该…」是写给自己的指令口吻——她平时自称「人家/我」，不会用第三人称给自己派活。
 PLAN_VOICE_RE = re.compile(r'作为歌伊[，,][ \t]*(?:可以|应当|应该|要|需要|不妨|不如|最好|能)')
 
 
@@ -398,8 +347,7 @@ INNER_MONOLOGUE_RE = re.compile(
 _CJK_RE = re.compile(r'[\u4e00-\u9fff\u3040-\u30ff]')
 _BOLD_LINE_RE = re.compile(r'^\*\*[^*\n]{2,80}\*\*$')
 _LATIN_RE = re.compile(r'[A-Za-z]')
-# 判「这一行是英文写的」：字母够多，且中文字数远少于字母数
-# （不能要求纯 ASCII——“I and 伊尔达”这种夹了人名的英文句也得认出来）
+# 判「这一行是英文写的」：字母够多且中文字数远少于字母数；不能要求纯 ASCII（夹了人名的英文句也得认出来）
 _REASON_OPENERS_RE = re.compile(
     r'^\s*(?:Okay|Ok|Alright|So|The user|User |They|He |She |I need|I should|I must'
     r'|I\'ll|Let me|Now|Given|Since|This is|We |Looking)', re.I)
@@ -454,8 +402,7 @@ def strip_english_preamble(text: str) -> str:
     logger.warning('已剥掉英文推理前言 %d 行：%r',
                    first_reply, '\n'.join(head).strip()[:120])
     kept = '\n'.join(lines[first_reply:]).strip()
-    # 残留草稿：砍完前言后剩下的还是一大段英文（形如 I'm thinking... something like, "…"），
-    # 说明模型从头到尾就没正经写台词——整条丢弃，绝不发出去。
+    # 残留草稿：砍完前言后剩下的还是大段英文（I'm thinking... something like, "…"）——她根本没写台词，整条丢弃
     if len(_LATIN_RE.findall(kept)) > 30 and not _CJK_RE.match(kept):
         logger.warning('砍掉前言后仍是英文草稿，整条丢弃：%r', kept[:120])
         return ''
@@ -606,19 +553,16 @@ def op_codes_to_plain(text: str, names: dict | None = None) -> str:
 class Renderer:
     def __init__(self, config: dict, relationship=None):
         self.config = config
-        # 关系服务（可为 None）：只用来问"这段关系到第几阶段了"，
-        # 好让高好感的私聊不被 1200 字的通用上限砍掉半句心里话。
+        # 关系服务（可为 None）：只用来问「这段关系到第几阶段了」，好让高好感私聊不被 1200 字砍掉半句心里话。
         self.relationship = relationship
-        # 用户通过「加载立绘」加进来的图放 state 目录 —— 放 data/ 里的话，
-        # OlivOS 每次重载都会把 data/ 整个删掉重建（见 config.get_state_dir 说明）
+        # 用户通过「加载立绘」加进来的图放 state 目录——放 data/ 里的话，OlivOS 每次重载都会整个删掉重建
         self.emote_dir = get_state_dir() / 'emote'
         self.emote_dir.mkdir(parents=True, exist_ok=True)
         # 兜底查找路径：OlivOS 释放出来的副本、插件包里的原件、以及历史遗留的 emote/
         self.released_emote_dir = get_data_dir() / 'emote'
         self.bundled_emote_dir = BASE_DIR / 'data' / 'emote'
         self._baked_emote_dir = BASE_DIR / 'emote'
-        # 立绘表：用户改的优先（且活得过重载），其次 OlivOS 释放的副本，最后插件包原件。
-        # 三份都没有才退回代码里的内置兜底表。
+        # 立绘表：用户改的优先（且活得过重载），其次 OlivOS 释放的副本，最后插件包原件；都没有才用内置表。
         self.emote_table: dict[str, dict] = load_emote_table([
             get_state_dir() / EMOTE_TABLE_FILE,
             get_data_dir() / EMOTE_TABLE_FILE,
@@ -635,8 +579,7 @@ class Renderer:
         self._emote_at: dict[str, list[float]] = {}      # 发图时间戳
         self._recent_replies: dict[str, list[bool]] = {}  # 最近几条回复带没带图
         self._lock = threading.Lock()
-        # 群聊「其他 AI」名单（由 Runtime 注入）：回复里登记过的昵称要断词，
-        # 免得被对方当成关键词再唤醒一次。为 None 时整段跳过（见 routing/group_other_ai.py）
+        # 群聊「其他 AI」名单（Runtime 注入）：登记过的昵称要断词，免得被当关键词再唤醒（None 时整段跳过）
         self.store = None
 
     # ---------------- 立绘 ----------------
@@ -820,6 +763,14 @@ class Renderer:
             lines.append(f"  {'[OK]' if path is not None else '[--]'} {key}: {shown}")
         return loaded, lines
 
+    def _immersed(self, msg: IncomingMessage) -> bool:
+        """是不是沉浸篇章：问关系服务、**不看好感阶段**；没注入服务或替身没实现时按「不是」处理。"""
+        probe = getattr(self.relationship, 'immersion_for', None)
+        try:
+            return bool(probe(msg)) if callable(probe) else False
+        except Exception:  # noqa: BLE001 - 判不出来就当日常，走原有上限
+            return False
+
     # ---------------- 渲染 ----------------
     def render(self, text: str, msg: IncomingMessage) -> RenderedReply | None:
         """清洗模型输出为可发送的回复。"""
@@ -835,8 +786,7 @@ class Renderer:
                 return mask_other_ai_names(value, self.store, session, protected_re=protected_re)
             return value
 
-        # 规则回声型思考泄露（见 detect_meta_leak）：对原始输出判，优先取最后一段台词，取不出来才整条不发。
-        # runtime 通常已经先重问过一次；走到这里说明重问也漏了（或这条不能重问）。
+        # 规则回声型思考泄露（见 detect_meta_leak）：对原始输出判，取不出台词才整条不发；runtime 通常已先重问过一次。
         meta_leak = detect_meta_leak(text) if self.config.get('meta_leak_guard_enabled', True) else ''
         if meta_leak:
             salvaged = salvage_meta_leak(text)
@@ -847,8 +797,7 @@ class Renderer:
                 logger.warning('回复整条都是规则复述/思考过程，整条不发（%s）：%r', meta_leak, text.strip()[:160])
                 fallback_text = str(self.config.get('reply_audit_fallback', '') or '').strip()
                 return RenderedReply(text=escape_message_text(_mask_text(fallback_text))) if fallback_text else None
-        # 写稿备忘/提纲（模型把「给自己的备忘」当台词说了）：整条不发。
-        # 必须放在所有清洗**之前**，对原始输出判——清洗之后它就不是这个形状了。
+        # 写稿备忘/提纲（模型把「给自己的备忘」当台词说了）：整条不发；必须放在所有清洗之前，对原始输出判。
         plan_leak = looks_like_plan(text)
         if plan_leak:
             logger.warning('回复像是「写稿备忘」而不是台词，整条不发（%s）：%r',
@@ -861,8 +810,7 @@ class Renderer:
         text = self._strip_thinking_process(text).strip()
         # 括号内心戏：先摘掉，免得它既被当成正式消息发出去、又去触发下面的审计
         text = INNER_MONOLOGUE_RE.sub('', text).strip()
-        # 自我保护：捕获 [REST:原因]。放在这里是因为它可能**没有正文**
-        # （她直接退场），后面所有「空正文就返回 None」的分支都要认这个标记。
+        # 自我保护：捕获 [REST:原因]——她可能没有正文（直接退场），后面所有「空正文就返回 None」的分支都要认它。
         rest_reason = ''
         rest_hit = False
         rest_match = REST_TAG_RE.search(text)
@@ -889,21 +837,13 @@ class Renderer:
             text = VOICE_TAG_RE.sub('', text).strip()
         if not text:
             return _drop()
-        # 英文推理前言（**My Response** + 英文计划）：放在标签剥离之后，
-        # 这样即使英文段里夹着 [REST:...]/[VOICE:...] 也已经先被摘走了
+        # 英文推理前言（**My Response** + 英文计划）：放在标签剥离之后，那时夹着的 [REST:]/[VOICE:] 已先被摘走
         text = strip_english_preamble(text)
         if not text:
             return _drop()
         # 同一句话被抄了两遍（「先想、再答」的典型副作用）
         text = collapse_duplicate_lines(text)
-        # 神职头衔削弱：放在审计之前，让审计看到的就是最终要发出去的文本
-        if self.config.get('religion_guard_enabled', True):
-            text, religion_hits = sanitize_religion(text)
-            if religion_hits:
-                logger.warning('已削弱神职头衔 %d 处（防内容风控）：%r',
-                               religion_hits, text[:100])
-        # 回复审计：必须放在表情码替换**之前**——替换之后正文里会带上我们自己生成的
-        # file:/// 本机路径，那时候再审计就是自己拦自己。
+        # 回复审计：必须放在表情码替换**之前**——替换后正文会带上自己生成的 file:/// 本机路径，再审计就是拦自己
         if self.config.get('reply_audit_enabled', True):
             hit = audit_reply(text)
             if hit:
@@ -1000,8 +940,7 @@ class Renderer:
         text = self._tidy_reply(text, session, single_paragraph=msg.is_group)
         # 长度上限
         max_len = int(self.config.get('max_reply_chars', 1200))
-        # 高阶好感放宽：最亲密的阶段正是她会大段说心事的时候，
-        # 1200 字一刀切会把话截在半句——这是玩家最容易察觉的"她话到嘴边又咽回去"。
+        # 高阶好感放宽：最亲密的阶段正是她会大段说心事的时候，1200 字一刀切会把话截在半句
         if max_len > 0 and not msg.is_group and self.relationship is not None:
             try:
                 stage = self.relationship.stage_for(msg)
@@ -1012,6 +951,9 @@ class Renderer:
                     max_len = int(max_len * 2)
                 elif stage >= 4:
                     max_len = int(max_len * 1.5)
+        # 沉浸再压 15%，且不跟好感阶段绑定（关系服务关着时沉浸照样在演）；缩完至少留 1 字
+        if max_len > 0 and not msg.is_group and self._immersed(msg):
+            max_len = max(1, int(max_len * 0.85))
         if len(text) > max_len:
             # 截断落进动作/昵称标记时退回片段起点，避免发出半个内部标记。
             for token in (*actions, *mentions):

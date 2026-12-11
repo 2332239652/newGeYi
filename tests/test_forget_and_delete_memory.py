@@ -24,6 +24,7 @@ class ForgetAndDeleteMemoryTest(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix='geyi_forget_del_')
         db_path = os.path.join(self.tmp, 'test.sqlite3')
         self.rt = Runtime()
+        self.rt.config['card_image_enabled'] = False  # 本文件断言文字回复；图片版见 test_cards.py
         self.rt.store = SQLiteStore(db_path)
         self.rt.commands.r = self.rt
         self.rt.memory.store = self.rt.store
@@ -113,6 +114,74 @@ class ForgetAndDeleteMemoryTest(unittest.TestCase):
         self.assertTrue(handled)
         self.assertIn('找不到序号为 99', text)
 
+    # ---------- 批量删除：删除记忆 1 2 14 ----------
+
+    def _seed(self, count: int) -> dict[int, str]:
+        """写入 count 条事实，返回「我的记忆」里看到的 序号 → 文本。"""
+        for i in range(count):
+            self.rt.store.add_user_fact(self.session.as_text(), self.uid, '事实%02d' % i, source='explicit',
+                                        importance=0.99 - i * 0.01)
+        return self._listing()
+
+    def _listing(self) -> dict[int, str]:
+        import re
+        _, text = self.say('我的记忆')
+        return {int(n): t for n, t in re.findall(r'^ +(\d+)\. (.+)$', text, flags=re.M)}
+
+    def test_batch_delete_removes_exactly_the_listed_entries(self):
+        before = self._seed(6)
+        self.assertEqual(6, len(before))
+        handled, text = self.say('删除记忆 1 3 6')
+        self.assertTrue(handled)
+        self.assertIn('已为你删除 3 条记忆', text)
+        for n in (1, 3, 6):
+            self.assertIn('「%s」' % before[n], text)
+        after = self._listing()
+        self.assertEqual({before[2], before[4], before[5]}, set(after.values()))   # 序号按原列表算，没有错位
+        self.assertIn('序号会重新编号', text)
+
+    def test_batch_delete_accepts_commas_ranges_and_fullwidth(self):
+        before = self._seed(8)
+        handled, text = self.say('删除记忆：1，3、5-6')
+        self.assertTrue(handled)
+        self.assertIn('已为你删除 4 条记忆', text)
+        self.assertEqual({before[2], before[4], before[7], before[8]}, set(self._listing().values()))
+        before = self._listing()
+        self.say('删除记忆１　２')                      # 全角数字、全角空格
+        self.assertEqual(set(before.values()) - {before[1], before[2]}, set(self._listing().values()))
+
+    def test_batch_delete_ignores_duplicates(self):
+        before = self._seed(3)
+        _, text = self.say('删除记忆 2 2 2')
+        self.assertIn('已为你删除第 2 条记忆', text)           # 去重后就是单条，沿用单条的回复
+        self.assertEqual({before[1], before[3]}, set(self._listing().values()))
+
+    def test_batch_delete_with_some_out_of_range_deletes_the_valid_ones(self):
+        before = self._seed(3)
+        _, text = self.say('删除记忆 1 2 14')
+        self.assertIn('已为你删除 2 条记忆', text)
+        self.assertIn('找不到序号 14', text)
+        self.assertEqual({before[3]}, set(self._listing().values()))
+
+    def test_batch_delete_all_out_of_range_deletes_nothing(self):
+        before = self._seed(2)
+        _, text = self.say('删除记忆 0 7')
+        self.assertIn('找不到序号为 0、7', text)
+        self.assertEqual(before, self._listing())
+
+    def test_batch_delete_with_a_bad_token_deletes_nothing(self):
+        before = self._seed(3)
+        _, text = self.say('删除记忆 1 abc 2')
+        self.assertIn('例如「删除记忆 1 2 14」', text)
+        self.assertEqual(before, self._listing())            # 有一处写错就整条不执行，避免误删
+
+    def test_batch_delete_never_touches_other_users(self):
+        other = '200002'
+        self.rt.store.add_user_fact(self.session.as_text(), other, '别人的秘密', source='explicit')
+        self._seed(2)
+        self.say('删除记忆 1 2 3')
+        self.assertEqual(1, len(self.rt.store.list_user_facts(self.session.as_text(), other)))
+
     def test_delete_memory_user_isolation(self):
         other_uid = '200002'
         self.rt.store.add_user_fact(self.session.as_text(), other_uid, '别人的秘密', source='explicit')
@@ -185,3 +254,24 @@ class ForgetAndDeleteMemoryTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
+
+
+class ParseIndexListTest(unittest.TestCase):
+    def parse(self, text):
+        from newGeYi.routing.commands_memory import parse_index_list
+        return parse_index_list(text)
+
+    def test_separators(self):
+        for text in ('1 2 14', '1,2,14', '1，2，14', '1、2、14', ' 1  2	14 ', '#1 #2 #14', '：1 2 14', '１ ２ １４'):
+            self.assertEqual(([1, 2, 14], []), self.parse(text), text)
+
+    def test_ranges_and_order_and_duplicates(self):
+        self.assertEqual(([5, 3, 4, 9], []), self.parse('5 3-4 4 9'))
+        self.assertEqual(([3, 4, 5], []), self.parse('5-3'))           # 写反了也认
+        self.assertEqual(([2, 3, 4], []), self.parse('2到4'))
+        self.assertEqual(([1, 2], []), self.parse('1～2'))
+
+    def test_bad_tokens_are_reported(self):
+        self.assertEqual(([1], ['abc']), self.parse('1 abc'))
+        self.assertEqual(([], []), self.parse(''))
+        self.assertEqual(([], ['1-99999999']), self.parse('1-99999999'))   # 不展开成亿个序号

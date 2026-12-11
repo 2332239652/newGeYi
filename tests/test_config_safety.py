@@ -133,7 +133,9 @@ class ExampleConfigTest(unittest.TestCase):
 
     def test_no_dead_keys(self):
         for dead in ('auto_memory_enabled', 'active_probability', 'active_cooldown_seconds',
-                     'reasoner_model'):
+                     'reasoner_model',
+                     # 2026-11-29 退役的键：已经没有任何代码读它，示例配置别再抄回去
+                     'religion_guard_enabled'):
             self.assertNotIn(dead, self.example, f'{dead} 已经没有任何代码读了')
 
     def test_secrets_are_blank(self):

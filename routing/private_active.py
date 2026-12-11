@@ -43,7 +43,7 @@ HOOK_MAX_AGE = 30 * 86400
 EVENT_QUIET_SECONDS = 10 * 60        # 对方 10 分钟内刚说过话：升段事件交给正常对话，不主动插一句
 
 # 没有记忆可挂钩（共同经历/约定）时的通用开场白，按阶段分档轮换。心动用户经历往往很少，
-# 以前这种情况直接放弃（no_memory），结果心动用户一条也收不到。2026-11-21 起草的占位文案，可随时改；
+# 以前这种情况直接放弃（no_memory），结果心动用户一条也收不到。2026-11-21 起草的占位文案；
 # tests/test_private_active_events.py 检查它们不越阶段（亲昵上限随阶段）。
 GENERIC_TEMPLATES = {
     4: (
@@ -771,7 +771,8 @@ class PrivateActiveService:
                 return ''
             if not self.planner.has_consent(session_key, int(state.get('stage') or 0)):
                 return ''
-            allowed, why = self._private_gate.allow(msg, check_trigger=False)
+            cost10 = self._private_gate.cost10_by_key(session_key)
+            allowed, why = self._private_gate.allow(msg, check_trigger=False, cost10=cost10)
             if not allowed:
                 log_veto(session_key, why)
                 return ''
@@ -781,7 +782,7 @@ class PrivateActiveService:
             if callable(mark):
                 mark(uid, stamp)
             self.planner.note_send(session_key, '', now=now)
-            self._private_gate.commit(session_key)
+            self._private_gate.commit(session_key, cost10)
         logger.info('私聊主动·升段剧情尝试 | 事件=%s | %s', event, session_key[-16:])
         return text
 
@@ -815,8 +816,7 @@ class PrivateActiveService:
         if number is None:
             log_veto(session_key, text)
             return ''
-        # 心动及以上：让模型按「随机小事 + 记忆素材」发挥；失败（模型挂了/两次都没过本地校验）就用上面的固定模板。
-        # 放在持锁段之前：生成要几秒，期间对方来了新消息/状态变了，下面的复核会丢掉这条计划。
+        # 心动及以上：模型发挥（失败用固定模板）；放持锁段之前，生成几秒里状态变了会被复核丢掉。
         seed_id = ''
         source = '模板'
         if int(stage) >= HIGH_STAGE and self.composer.enabled():
@@ -839,14 +839,15 @@ class PrivateActiveService:
                 return ''
             if self.planner._in_quiet(time.time() if now is None else now):
                 return ''
-            allowed, why = self._private_gate.allow(msg, check_trigger=False)
+            cost10 = self._private_gate.cost10_by_key(session_key)
+            allowed, why = self._private_gate.allow(msg, check_trigger=False, cost10=cost10)
             if not allowed:
                 log_veto(session_key, why)
                 return ''
             if not self._deliver(msg, text, space):
                 return ''
             self.planner.note_send(session_key, hook_id, now=now)
-            self._private_gate.commit(session_key)
+            self._private_gate.commit(session_key, cost10)
             if source == '模型':
                 self.composer.note_sent(session_key, seed_id, text)
         logger.info('私聊主动搭话 | 来源=%s | 模板=%s | 种子=%s | %s', source, number, seed_id or '-', session_key[-16:])
@@ -866,8 +867,7 @@ class PrivateActiveService:
             logger.exception('私聊主动：安排配图失败')
 
     def _deliver(self, msg, text, space) -> bool:
-        # 静默/睡着的时候不该有任何外发——主动搭话是唯一「不请自来」的消息，
-        # 它是作息和休息开关唯一漏掉的出口（2026-11-17 补齐）。
+        # 静默/睡着时不该有任何外发——主动搭话是唯一「不请自来」的消息，也是作息开关唯一漏掉的出口。
         session_key = msg.session.as_text()
         gate = getattr(self.r, 'is_resting', None)
         if callable(gate):

@@ -1,0 +1,30 @@
+# 项目工具配置（不是打包配置：插件由 OlivOS 按目录加载，不走 pip 安装）。
+# 规则说明见 AGENTS.md §4；现存违规由 tools/ratchet_baseline.json 兜底，只许减少、不许增加（tools/ratchet.py）。
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["data", "webui"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W",      # pycodestyle
+    "F",           # pyflakes：未使用的导入/变量、未定义名字
+    "B",           # bugbear：常见隐患（循环变量闭包、raise 不带 from 等）
+    "C4",          # 推导式写法
+    "UP",          # 现代 Python 写法
+    "I",           # 导入排序
+    "BLE",         # 禁止宽泛的 except Exception（吞错是「屎山」的主要来源之一）
+    "S110",        # 禁止 try/except/pass 静默吞错
+]
+ignore = [
+    "UP031",       # 项目一直用 % 格式化，不强推 f-string
+    "UP009",       # `# -*- encoding: utf-8 -*-` 是项目约定的文件头
+]
+
+[tool.ruff.lint.per-file-ignores]
+# 测试里为了模拟故障常常故意吞异常
+"tests/*" = ["BLE001", "S110"]
+# 指令登记表是「数据」：里面给用户看的一句话简介不强制折行
+"routing/command_table.py" = ["E501"]
+"routing/command_table_admin.py" = ["E501"]

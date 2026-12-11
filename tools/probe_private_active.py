@@ -1,7 +1,7 @@
 # -*- encoding: utf-8 -*-
 """主动私聊「模型发挥」真模型验收工具（只生成、不发送）。
 
-用法（在 plugin/app 目录下；Git Bash 里用完整 python 路径，见 CLAUDE.md）：
+用法（在 plugin/app 目录下；Git Bash 里用完整 python 路径，见 docs/process/LOCAL_ENV.md）：
 
     python newGeYi/tools/probe_private_active.py --n 25 --provider main-chat --out 报告.md
 

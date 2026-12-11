@@ -364,7 +364,9 @@ class NarratorService:
 
     def _generate(self, msg, store, session: str, space: str, ledger: dict, direction: str, auto: bool):
         cfg = self.cfg
-        max_chars = int(cfg.get('narrator_max_chars', 180) or 180)
+        # 用户可见的旁白正文按阶段预算再压 15%（与沉浸回复同一比例）；内部摘要与生成 token 不动：
+        # 模型仍需要空间把话说完整，否则截断落在半句上；缩完至少留 1 字，别让小上限变成 0。
+        max_chars = max(1, int(int(cfg.get('narrator_max_chars', 180) or 180) * 0.85))
         stage = self._stage_for(msg)
         card = immersion_mod.get_card(store, session, space)
         turns = ledger_mod.turns_in_space(store, session, space,

@@ -1,0 +1,23 @@
+# 统一编辑器行为（VS Code / PyCharm / Codex 等都认）。
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{json,yml,yaml}]
+indent_size = 2
+
+# app.json 必须是「无 BOM 的 UTF-8」，OlivOS 读不了带 BOM 的清单
+[app.json]
+charset = utf-8
+
+[*.md]
+trim_trailing_whitespace = false
+
+[*.html]
+indent_size = 2

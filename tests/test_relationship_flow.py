@@ -29,7 +29,7 @@ from newGeYi.relationship.stages import thunder_disclosure_excerpt  # noqa: E402
 from newGeYi.relationship.state import day_key  # noqa: E402
 from newGeYi.runtime.app import Runtime  # noqa: E402
 from newGeYi.runtime.private_turns import _PendingTurn  # noqa: E402
-from newGeYi.tests.test_batch2_voice import HeldExecutor  # noqa: E402
+from newGeYi.tests.test_voice_queue import HeldExecutor  # noqa: E402
 
 OWNER = '1364901114'
 

@@ -28,7 +28,7 @@ DATA_DIR_NAME = 'newGeYi'
 # 2026-10-30：上一轮发了 v2.6.0 但只改了 app.json，这里还留在 2.5.0，
 # 于是日志/「歌伊状态」全都是 v2.5.0，和 GitHub 上的 tag 对不上。
 # 现在启动时会主动比对两个版本号，不一致就打 warning（见 version_mismatch）。
-PLUGIN_VERSION = '2.17.3'
+PLUGIN_VERSION = '2.21.0'
 
 # 主动搭话的“无事可说不回复”标记（模型只需输出这一行即表示忽略）
 SKIP_ACTIVE = '【歌伊忽略】'
@@ -114,7 +114,7 @@ DEFAULT_CONFIG = {
     #      "model": "deepseek-flash", "api_key": "sk-...",
     #      "extra_body": {"thinking": {"type": "disabled"}}},
     #     {"name": "relay", "kinds": ["memory_curate"], "priority": 1,
-    #      "endpoint": "https://relay.example.com/v1/chat/completions",
+    #      "endpoint": "https://api.relay.cloud/v1/chat/completions",
     #      "model": "deepseek-v4.1-flash", "api_key": "sk-...",
     #      "extra_body": {"reasoning_effort": "low"}}
     #   ]
@@ -135,7 +135,12 @@ DEFAULT_CONFIG = {
         'probe_interval_seconds': 300,   # 后台探测间隔（秒）：5 分钟爬一级
         'probe_success_needed': 1,       # 探测成功几次算恢复并切回
         'probe_repair_per_round': 2,     # 每轮顺手体检几个「挂着不可用标签」的低优先渠道
-        'probe_timeout_seconds': 10,     # 单次探测超时
+        'probe_timeout_seconds': 20,     # 单次探测超时
+        # 探测请求的 max_tokens（2026-11-24）。原来写死 1，本意是「越便宜越好」，
+        # 但带思考预算的渠道会直接拒绝极小的 max_tokens：star 站对 gemini-3.8-flash
+        # 返回 400「max_tokens 太小，少于思考预算，建议 64000」，探测于是永远判定
+        # 「未恢复」，渠道一旦被判死就再也回不来。1024 足够产出可见回复，成本仍可忽略。
+        'probe_max_tokens': 1024,
         # ===== 链路抖动容忍（2026-11-12，骰主：中转/反代波动很正常）=====
         # 全挂后**先不锁定**：等这么多秒，从锚点重试一次；重试成功就当作没发生，
         # 仍失败才通知骰主 + 锁定兜底渠道。0 = 退回「立刻锁定」的老行为。
@@ -230,11 +235,11 @@ DEFAULT_CONFIG = {
     # 后台巡检间隔（秒）
     'private_active_tick_seconds': 60,
     # ===== 歌伊生图（imagegen/，docs/IMAGEGEN.md）=====
-    # 总开关；用户指令「歌伊自拍 / 歌伊画图 <画面>」仅赞助者可用：二档每天 5 张、一档每天 3 张，骰主不限
+    # 总开关；用户指令「歌伊自拍 / 歌伊画图 <画面>」仅赞助者可用：每周额度（默认一档二档都是 40 张），骰主不限
     'image_gen_enabled': False,
     'image_gen_group_enabled': True,
-    'image_daily_quota_tier1': 3,
-    'image_daily_quota_tier2': 5,
+    'image_weekly_quota_tier1': 40,
+    'image_weekly_quota_tier2': 40,
     # 歌伊主动配图：挂在周期性主动私聊后面，按概率带一张，不占用户额度，每人每天最多 N 张（默认关）
     'image_proactive_enabled': False,
     'image_proactive_chance': 0.35,
@@ -245,11 +250,11 @@ DEFAULT_CONFIG = {
     'image_max_concurrent': 2,
     'image_max_pending': 6,
     'image_user_cooldown_seconds': 20,
-    # 画师串（留空 = 画图插件的预设 7「V4.5 通用」）
-    'image_artist': '',
+    # 默认 V5 Full；参考文件名限定在 data/portraits。
+    'image_artist': '', 'image_gen_model': 'nai-diffusion-5-full',
+    'image_style_reference': '', 'image_outfit_reference': '',
     # 积分站 token：留空则读 NovelAIPainterV9 的 api_keys.json（与画图插件共用一份）；也可用环境变量 GEYI_NAI_TOKEN
-    'image_nai_api_key': '',
-    'image_nai_keys_file': '',
+    'image_nai_api_key': '', 'image_nai_keys_file': '',
     # 私聊回合调度：合并短时间连发，再用本地线索决定是否接话。
     'private_companion_mode': 'natural',  # warm / natural / focused
     'private_companion_debounce_seconds': 2.5,
@@ -512,7 +517,7 @@ DEFAULT_CONFIG = {
     'image_cache_max_bytes': 64 * 1024 * 1024,
     # 「取不到」的负缓存：QQ 图链过期是常态，10 分钟内同一个 ref 不再重试
     'image_fail_cache_seconds': 600,
-    'emote_enabled': True,
+    'emote_enabled': True, 'card_image_enabled': True,   # 后者：信息量大的指令回复发图片，见 docs/CARDS.md
     'collapse_short_multiline': False,  # 默认关闭（由 config.json 开起）；单元测试依赖默认换行行为
     'strip_repeated_ellipsis': True,
     'strip_trailing_period': True,
@@ -566,11 +571,6 @@ DEFAULT_CONFIG = {
     'panel_local_port': 18765,
     'reply_audit_enabled': True,
     'reply_audit_fallback': '',
-    # 神职头衔削弱：她跟人玩「封官过家家」时会自称「本教皇」「本大主教」，
-    # 甚至给别人封大主教——这是 QQ 内容风控最敏感的一类（2026-11 实测：715 条
-    # 回复里 6.2% 命中，且成串连发）。开着只削头衔，不删任何设定：
-    # 修女／教会／祈祷／礼拜堂照旧说，见 presentation/renderer.sanitize_religion。
-    'religion_guard_enabled': True,
     # 思考泄露守卫（2026-11-22）：模型偶发把「字数/不当客服/回一句…即可」这类规则复述当成回复发出来。
     # 开着：识别后先重问一次（leak_retry_enabled），重问也漏就取最后一段台词，取不出来才整条不发；
     # 见 presentation/renderer.detect_meta_leak、runtime/app._retry_if_meta_leak。

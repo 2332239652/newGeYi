@@ -82,7 +82,8 @@ class QuotaViewTest(unittest.TestCase):
             self.rt.private_gate.commit(self._session())
         _handled, text = self._say('我的额度')
         self.assertIn('已用 2 / 2', text)
-        self.assertIn('省点 token', text, '用完时要说明是为了省主人的 token')
+        self.assertIn('省点 token', text, '用完时要说明是为了省 token')
+        self.assertNotIn('主人', text)
 
     def test_no_quota_configured(self):
         self.rt.config['private_daily_quota'] = 0

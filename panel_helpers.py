@@ -21,11 +21,11 @@ BOOL_KEYS = {
     'private_enabled', 'private_trigger_only', 'passive_enabled', 'active_enabled', 'active_shadow', 'mention_on_at_all',
     'route_debug', 'worldbook_enabled', 'memory_enabled', 'memory_curator_enabled',
     'memory_private_enabled', 'memory_private_to_group',
-    'image_enabled', 'emote_enabled', 'voice_enabled', 'rest_enabled', 'rest_private_forever',
+    'image_enabled', 'emote_enabled', 'card_image_enabled', 'voice_enabled', 'rest_enabled', 'rest_private_forever',
     'panel_local_enabled',
     'galgame_enabled', 'galgame_shadow', 'galgame_owner_exempt',
     'immersion_enabled', 'immersion_affection_enabled', 'story_recap_enabled', 'narrator_enabled',
-    'reply_audit_enabled', 'religion_guard_enabled', 'meta_leak_guard_enabled', 'leak_retry_enabled',
+    'reply_audit_enabled', 'meta_leak_guard_enabled', 'leak_retry_enabled',
     'sleep_enabled', 'sleep_notice_once', 'sleep_owner_exempt',
     'sponsor_memory_keep',
     'memory_relevance_enabled', 'memory_temporal_anchor', 'memory_cross_group_enabled',
@@ -112,7 +112,7 @@ NUMBER_KEYS = {
     'private_active_llm_max_chars': (30, 300, True),
     'private_active_llm_max_tokens': (100, 8000, True),
     # 歌伊生图
-    'image_daily_quota_tier1': (0, 50, True), 'image_daily_quota_tier2': (0, 100, True),
+    'image_weekly_quota_tier1': (0, 500, True), 'image_weekly_quota_tier2': (0, 500, True),
     'image_proactive_chance': (0, 1, False), 'image_proactive_daily_per_user': (0, 5, True),
     'image_max_concurrent': (1, 4, True), 'image_max_pending': (1, 20, True),
     'image_user_cooldown_seconds': (0, 600, True),
@@ -127,12 +127,13 @@ NUMBER_KEYS = {
 }
 ENUM_KEYS = {
     'private_companion_mode': ('warm', 'natural', 'focused'),
+    'image_gen_model': ('nai-diffusion-5-full', 'nai-diffusion-5-curated', 'nai-diffusion-4-5-full'),
 }
 STRING_KEYS = {'assistant_name': 80, 'active_quiet_hours': 11, 'reply_audit_fallback': 2000,
                'galgame_judge_model': 120, 'affection_provider': 80,
                'sponsor_thanks_text': 200,
                'sleep_window': 11, 'sleep_notice_text': 120, 'scene_provider': 80, 'narrator_provider': 80,
-               'image_artist': 600}
+               'image_artist': 600, 'image_style_reference': 240, 'image_outfit_reference': 240}
 LIST_KEYS = {'triggers': (50, 80), 'owner_ids': (50, 40), 'ignore_sender_ids': (200, 40),
              'incomplete_tails': (100, 80), 'galgame_exempt_ids': (50, 40),
              'sponsor_ids': (500, 40), 'sponsor_tier1_ids': (500, 40),
