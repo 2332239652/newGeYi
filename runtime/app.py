@@ -29,7 +29,7 @@ from ..context.images import ImageContext
 from ..context.qq_reactions import Reactions, split_action
 from ..context.private_history import recent_for_message
 from ..context.prompt_builder import PromptBuilder
-from ..context.prompt_observability import build_request, turn_observations
+from ..context.prompt_observability import turn_observations
 from ..context.scene import SceneKeeper
 from ..memory.story_recap import StoryRecapKeeper
 from .image_service import ImageService
@@ -40,7 +40,7 @@ from ..memory.spaces import current_space, snapshot_space
 from ..memory.worldbook import WorldbookService
 from ..models import IncomingMessage, SessionKey
 from ..presentation.renderer import Renderer, detect_meta_leak, is_silent_reply, op_codes_to_plain
-from ..providers.llm_gateway import RoutingLLMGateway, new_request_id
+from ..providers.llm_gateway import RoutingLLMGateway
 from ..relationship.service import RelationshipService
 from ..relationship.stages import DAILY_TOPIC_HEADING
 from ..relationship.stages import audit_overstep
@@ -51,11 +51,10 @@ from ..routing.message_router import MessageRouter
 from ..routing.permissions import Permissions
 from ..storage.database import SQLiteStore
 from ..storage.safety import Safety, attributed
-from .quota_notice import notify_group_quota
 from .proc_log import _ProcLogHandler
 from ..voice.manager import VoiceManager
 from .rest import RestGuard, render_auto_rest_reply
-from . import sponsor_models, story_switch
+from . import model_search, story_switch
 from .private_gate import PrivateGate
 from .private_turns import PrivateTurnCoordinator, strip_current_turn
 from .scheduler import SessionScheduler
@@ -833,7 +832,7 @@ class Runtime:
 
     # ==================== 生成任务 ====================
     def _ask(self, msg: IncomingMessage, kind: str, level: int, cfg: dict):
-        """拼上下文 + 调一次模型。返回 (result, text, include_topic)；失败时 result 为 None。
+        """拼上下文并生成，模型请求搜索时带资料再答一次。返回 (result, text, include_topic)；失败时 result 为 None。
 
         `level` 只对主动搭话有意义（0 严格 / 1 中性 / 2 软化），被动回复恒为 0。
         """
@@ -849,15 +848,10 @@ class Runtime:
             logger.exception('拼 prompt 失败（kind=%s, level=%s）| %s',
                              kind, level, msg.session.as_text()[-16:])
             return None, '', False
-        req = build_request(observe, messages, msg, kind, level, cfg, new_request_id())
-        try:
-            result = self.gateway.chat(sponsor_models.with_preference(self, msg, req, kind),
-                                       kind=kind, session_key=msg.session.as_text())
-        except Exception:  # noqa: BLE001
-            logger.exception('网关调用抛异常（kind=%s, level=%s）| %s',
-                             kind, level, msg.session.as_text()[-16:])
+
+        result = model_search.generate_reply(self, msg, kind, level, cfg, messages, observe)
+        if result is None:
             return None, '', False
-        notify_group_quota(self, msg, result)
         include_topic = any(
             item.get('role') == 'system' and DAILY_TOPIC_HEADING in str(item.get('content', ''))
             for item in messages)
@@ -1048,7 +1042,6 @@ class Runtime:
     @attributed
     def process_job(self, msg: IncomingMessage, kind: str) -> None:
         if kind == 'narrator':
-            # 旁白任务（导演指令）：不走歌伊的回复流程，不写对话记录和记忆缓冲；空间核对在里面做
             self.narrator.process(msg)
             return
         if not self._message_space_current(msg):
@@ -1058,6 +1051,7 @@ class Runtime:
         if not getattr(msg, 'memory_space_id', ''):
             msg = self._freeze_message_space(msg)
         cfg = self.config
+        msg = replace(msg, search_turn={})
         self.prompt_builder.config = cfg
         self.renderer.config = cfg
         is_active = kind == 'active'

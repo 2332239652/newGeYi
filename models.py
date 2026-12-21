@@ -55,6 +55,8 @@ class IncomingMessage:
     story_mode_enabled: bool | None = None
     # 到达时写入的自增行号，清空会话后也不会复用。0 表示未提前写入。
     history_row_id: int = 0
+    # 仅在 process_job 内共享，主动升级和重写复用同一次检索。
+    search_turn: dict | None = field(default=None, compare=False, hash=False, repr=False)
 
 
 @dataclass(frozen=True)

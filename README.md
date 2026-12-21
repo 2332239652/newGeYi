@@ -9,6 +9,8 @@
 
 ---
 
+**需要联网搜索或 B 站视频互动？** 同时安装 [歌伊的 B 站漫游](https://github.com/search?q=geyi-bili-wanderer+in%3Aname&type=repositories)，参见[联网问答与安装说明](docs/MODEL_SEARCH.md)。只用聊天、记忆和世界书时，单装本体即可。
+
 ## 目录
 
 - [1. 快速开始](#1-快速开始)
