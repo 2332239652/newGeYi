@@ -18,6 +18,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault('GEYI_DATA_DIR', tempfile.mkdtemp(prefix='geyi_cfg_tests_'))
 
@@ -95,6 +96,50 @@ class NormalSaveTest(_TempState):
         self.assertFalse(saved['passive_enabled'])
         self.assertTrue((self.dir / 'config.json.bak-auto').exists(), '没有滚动备份')
         self.assertFalse(list(self.dir.glob('*.tmp')), '留下了临时文件')
+
+    def test_disk_replaced_by_non_object_or_nonfinite_number_is_preserved(self):
+        for raw in ('[]', 'null', '{"timeout":NaN}', '{"timeout":1e999}'):
+            with self.subTest(raw=raw):
+                self.write('{}')
+                cfg = C.load_config()
+                self.write(raw)
+                with self.assertRaises(C.ConfigWriteBlocked):
+                    C.save_config(cfg)
+                self.assertEqual(self.path.read_text(encoding='utf-8'), raw)
+
+    def test_invalid_candidate_keeps_original_and_rolling_backup(self):
+        self.write('{}')
+        cfg = C.load_config()
+        backup = self.dir / 'config.json.bak-auto'
+        backup.write_text('{"previous":true}', encoding='utf-8')
+        for bad in ([], dict(cfg, timeout=float('nan')), dict(cfg, nested=[float('inf')])):
+            with self.subTest(kind=type(bad).__name__):
+                with self.assertRaises(C.ConfigWriteBlocked):
+                    C.save_config(bad)
+                self.assertEqual(self.path.read_text(encoding='utf-8'), '{}')
+                self.assertEqual(backup.read_text(encoding='utf-8'), '{"previous":true}')
+
+    def test_nonfinite_numbers_are_not_published_on_reload(self):
+        self.write('{"nested":[1e999]}')
+        value = C.load_config()
+        self.assertNotIn('nested', value)
+        self.assertTrue(C.config_load_error())
+        self.assertEqual(len(list(self.dir.glob('config.json.broken-*'))), 1)
+
+    def test_invalid_legacy_config_is_not_shadowed_by_new_defaults(self):
+        old = self.dir / 'old'
+        old.mkdir()
+        legacy = old / 'config.json'
+        legacy.write_text('{broken', encoding='utf-8')
+        with patch.object(C, 'BASE_DIR', old):
+            default = C.load_config()
+            self.assertFalse(self.path.exists())
+            self.assertTrue(C.config_load_error())
+            with self.assertRaises(C.ConfigWriteBlocked):
+                C.save_config(default)
+            legacy.write_text('{"triggers":["歌伊测试"]}', encoding='utf-8')
+            self.assertEqual(C.load_config()['triggers'], ['歌伊测试'])
+            self.assertEqual(json.loads(self.path.read_text(encoding='utf-8'))['triggers'], ['歌伊测试'])
 
     def test_first_run_creates_defaults(self):
         cfg = C.load_config()                    # 文件不存在 → 写一份默认

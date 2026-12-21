@@ -67,6 +67,8 @@ class ImageRequest:
     scale: float = 6.0                 # 与 NovelAIPainterV8 对 V4.5 的默认一致（骰主验收过的组合）
     sampler: str = 'k_dpmpp_2m'
     extra: dict = field(default_factory=dict)
+    role_caption: str = ''
+    role_position: str = ''
 
 
 @dataclass
@@ -162,6 +164,20 @@ def build_body(req: ImageRequest, seed: int) -> dict:
         params['director_reference_information_extracted'] = [1] * len(refs)
         params['director_reference_strength_values'] = strengths
         params['director_reference_secondary_strength_values'] = secondary
+    if req.model in (MODEL_V5_FULL, MODEL_V5_CURATED) and (req.role_caption or req.role_position):
+        # The upstream calls the shared V4+ structured caption schema v4_prompt even for V5.
+        x = {'left': 0.3, 'center': 0.5, 'right': 0.7}.get(req.role_position)
+        centers = [{'x': x if x is not None else 0.5, 'y': 0.5}]
+        for field_name, base, caption in (
+            ('v4_prompt', req.prompt, req.role_caption or 'woman'),
+            ('v4_negative_prompt', req.negative, ''),
+        ):
+            params[field_name] = {
+                'caption': {'base_caption': base, 'char_captions': [{'char_caption': caption, 'centers': centers}]},
+                'use_coords': x is not None,
+                'use_order': True,
+                'legacy_uc': False,
+            }
     params.update(req.extra or {})
     return {'input': req.prompt, 'model': req.model, 'action': 'generate', 'parameters': params}
 

@@ -134,10 +134,10 @@ class PrivateGate:
         except (ValueError, AttributeError):
             return 0, 0.0
 
-    def _day_counter(self, key: str) -> int:
+    def _day_counter(self, key: str, today: str) -> int:
         raw = str(self.store.get_setting(key) or '')
         day, _, value = raw.partition(':')
-        if day != _today():
+        if day != today:
             return 0
         try:
             return int(value or 0)
@@ -150,7 +150,7 @@ class PrivateGate:
     def _tenths_key(self, kind: str, session_key: str = '') -> str:
         return self._key('use10', session_key) if kind == 'user' else 'priv.gday10'
 
-    def _counter10(self, kind: str, session_key: str = '') -> int:
+    def _counter10(self, kind: str, session_key: str = '', today: str | None = None) -> int:
         """读十分位计数，能把「同日回滚后旧版本加的整条」算回来。
 
         三种情形：
@@ -159,15 +159,16 @@ class PrivateGate:
         3. 精确键是今天的，但旧整数键更大（说明中途回滚跑过旧代码，它只加旧键）→
            把超出的整数条数按 10 补回精确值，避免升级回来时把那段用量抹掉。
         """
+        today = today or _today()
         precise = 0
         raw = str(self.store.get_setting(self._tenths_key(kind, session_key)) or '')
         day, _, value = raw.partition(':')
-        if day == _today():
+        if day == today:
             try:
                 precise = max(0, int(value or 0))
             except ValueError:
                 precise = 0
-        legacy = self._day_counter(self._legacy_key(kind, session_key)) * 10
+        legacy = self._day_counter(self._legacy_key(kind, session_key), today) * 10
         if legacy <= 0:
             return precise
         if precise <= 0:
@@ -375,13 +376,13 @@ class PrivateGate:
         except Exception:  # noqa: BLE001 - 记账失败不能挡住回复
             logger.exception('私聊闸门记账失败（连发）')
 
-        day = _today()
         try:
             # 单人 + 全局两个计数放在同一个 SQLite 事务里：全局计数所有人共用，
             # 读改写若不在一个事务内，两个人同时 commit 时后写的会把前一个的一条抹掉。
             with _counter_transaction(self.store):
-                used10 = self._counter10('user', session_key)
-                global10 = self._counter10('global')
+                day = _today()  # 等到写锁后取一次日期，所有读写使用同一天。
+                used10 = self._counter10('user', session_key, day)
+                global10 = self._counter10('global', today=day)
                 self._write10('user', session_key, day, used10 + cost)
                 self._write10('global', '', day, global10 + cost)
         except Exception:  # noqa: BLE001
@@ -390,12 +391,13 @@ class PrivateGate:
     def reset(self, session_key: str = '') -> None:
         """清掉状态（换天/手动重置用）。不传 session 就只清全局计数。"""
         try:
-            if session_key:
-                for name in ('use', 'use10', 'last', 'burst'):
-                    self.store.set_setting(self._key(name, session_key), '')
-                return
-            self.store.set_setting('priv.gday', '')
-            self.store.set_setting('priv.gday10', '')
+            with self.quota_guard(), _counter_transaction(self.store):
+                if session_key:
+                    for name in ('use', 'use10', 'last', 'burst'):
+                        self.store.set_setting(self._key(name, session_key), '')
+                    return
+                self.store.set_setting('priv.gday', '')
+                self.store.set_setting('priv.gday10', '')
         except Exception:  # noqa: BLE001
             logger.exception('私聊闸门重置失败')
 

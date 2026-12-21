@@ -28,12 +28,22 @@ import threading
 import time
 import uuid
 from contextlib import nullcontext
+from contextvars import copy_context
 
 import requests
 
 from ..models import ModelRequest, ModelResult
 from ..storage.database import SQLiteStore
-from . import usage_probe
+from . import metered_request, personal_route, request_thinking, usage_probe
+from .anthropic_body import convert_messages
+
+# 错误码分类搬到了 fault_policy：这里重新导出，旧导入路径与测试继续可用。
+from .fault_policy import (  # noqa: F401
+    AUTH_STATUS,
+    CLIENT_ERROR_STATUS,
+    RETRYABLE_STATUS,
+    is_provider_fault,
+)
 from .usage_probe import (  # noqa: F401 - 解析逻辑搬去 usage_probe 了，旧导入路径继续可用
     cached_tokens_from_usage,
     response_usage,
@@ -43,44 +53,12 @@ from .usage_probe import (  # noqa: F401 - 解析逻辑搬去 usage_probe 了，
 
 logger = logging.getLogger('newGeYi.gateway')
 
-RETRYABLE_STATUS = {429, 500, 502, 503, 504}
-# 认证类错误：key 无效/欠费不会自己好，重试与等待都没意义
-AUTH_STATUS = {401, 403}
-# 请求本身有问题的状态码（请求体坏了 / 图太大 / 参数不合法）。
-# 这类错误**换渠道也没用**，更不能记成「渠道不健康」——否则一个坏请求就能把
-# 所有渠道判死、切到兜底渠道并锁定，还要给骰主发一条「全挂」（2026-11-03 审查发现）。
-CLIENT_ERROR_STATUS = {400, 404, 405, 409, 413, 414, 415, 422, 431, 501}
 # 后台任务：它们的超时/连接抖动**不计入渠道健康**（提炼是"尽力而为"，不该拖累聊天）。
 # 见 _mark_failure 里的说明与 2026-11-07 的失败率数据（提炼 28% vs 聊天 1~3%）。
-BACKGROUND_KINDS = frozenset({'memory_curate', 'scene', 'affection', 'gate', 'image_prompt'})
+BACKGROUND_KINDS = frozenset({'memory_curate', 'scene', 'affection', 'gate'})
 # 前台：聊天类。旁白（narrator）是沉浸篇章里和歌伊共演的主持人，口径与歌伊一致，走前台，不碰后台组。
-FOREGROUND_KINDS = frozenset({'chat', 'passive', 'active', 'narrator'})
+FOREGROUND_KINDS = frozenset({'chat', 'passive', 'active', 'narrator', 'image_prompt'})
 PROBE_PROMPT = 'hi'
-
-
-def is_provider_fault(error_code: str) -> bool:
-    """这个错误码算不算「渠道自己有问题」。
-
-    - 空回复（思考链吃光 max_tokens）：是**请求/模型输出**问题，不是渠道故障；
-    - 4xx 请求错误：这一次的请求有问题，换个渠道问同一件事还是同样的错；
-    - 429 是限流：本次可以换渠道重试，但不记健康失败、不触发全挂；
-    - 超时 / 连接 / 5xx / 401 / 403：渠道问题。
-    `chat()` 只有在最后一轮失败**是渠道问题**时才升级到兜底渠道并锁定。
-    """
-    code = str(error_code or '')
-    if not code:
-        return True
-    if code in ('empty_content', 'budget_exhausted', 'superseded', 'http_429'):
-        return False
-    if code in ('no_api_key', 'no_provider'):
-        return True
-    if code.startswith('http_'):
-        try:
-            status = int(code[5:])
-        except ValueError:
-            return True
-        return status not in CLIENT_ERROR_STATUS
-    return True
 
 
 def _stamped(result: ModelResult, request_id: str) -> ModelResult:
@@ -406,6 +384,21 @@ class LLMGateway:
         with self._lock:
             return self._anchor_name
 
+    def _apply_ceiling(self, pairs, current):
+        """手动锚点：备份只在锚点及其以下挑。
+
+        锚点下面一个都没有时（例如锚点选的是最后一个渠道），宁可越过锚点兜底——
+        回复优先级永远高于「别乱花钱」。
+        """
+        ceiling = self._anchor_priority_locked()
+        if ceiling is None:
+            return pairs
+        scoped = [p for p in pairs if p[0].priority >= ceiling or p[0].name == current]
+        if any(p[0].name != current for p in scoped):
+            return scoped
+        logger.warning('手动锚点 %s 之下没有其他渠道，本轮忽略锚点限制', self._anchor_name)
+        return pairs
+
     def _ordered_pairs(self, kind: str = '') -> list[tuple[Provider, ProviderState]]:
         """候选顺序：当前渠道 → 其他健康渠道 → 不健康渠道兜底（同级按 priority）。
 
@@ -424,14 +417,12 @@ class LLMGateway:
             current = self._current_name
             hold = self._hold_name
 
-        # 锁定兜底渠道：只准用它，一个别的都不试。
-        # 骰主的口径是「五个全挂就切官方 DeepSeek 不再尝试，直到我手动切回其中一个」——
-        # 这个语义 anchor 表达不了（anchor 只是「不许越过它往上」，
-        # 而官方 DeepSeek 排在最后，锚点逻辑会判定"之下没有渠道"从而忽略限制）。
+
+        # 兜底锁只允许锁定渠道。锚点以下无其他渠道时可放宽，不能代替兜底锁。
         strict_kinds = bool(self.config.get('_gateway_strict_route_kinds'))
 
         def eligible(provider):
-            if not kind or (strict_kinds and kind == 'image_prompt'):
+            if not kind:
                 return True
             if strict_kinds:
                 return provider.kinds is None or kind in provider.kinds
@@ -466,16 +457,7 @@ class LLMGateway:
             # 全是 manual_only 且当前不在其中：宁可退回全部，也别让机器人哑掉
             logger.warning('仅剩 manual_only 渠道可用，临时退回全部渠道以免无法回复')
 
-        # 手动锚点：备份只在锚点及其以下挑。锚点下面一个都没有时（例如锚点选的是
-        # 最后一个渠道），宁可越过锚点兜底——回复优先级永远高于「别乱花钱」。
-        ceiling = self._anchor_priority_locked()
-        if ceiling is not None:
-            scoped = [p for p in pairs if p[0].priority >= ceiling or p[0].name == current]
-            if any(p[0].name != current for p in scoped):
-                pairs = scoped
-            else:
-                logger.warning('手动锚点 %s 之下没有其他渠道，本轮忽略锚点限制',
-                               self._anchor_name)
+        pairs = self._apply_ceiling(pairs, current)
 
         # ===== 显式声明优先（2026-11-18）=====
         # 骰主的要求是「前后台路由分开：后台三条渠道自己管自己」。以前 `serves()` 里
@@ -741,17 +723,14 @@ class LLMGateway:
             token = self._operation_token_locked()
             budget = float(self._failover_cfg.get('total_timeout_seconds', 60) or 0)
             deadline = start + budget if budget > 0 else 0.0
-            candidates = self._ordered_pairs(kind)
+            candidates = personal_route.prefer(
+                self, kind, req.preferred_provider, self._ordered_pairs('passive' if kind == 'image_prompt' else kind))
         if not candidates:
             return ModelResult(ok=False, error_code='no_provider',
                                error_message='未配置任何模型渠道')
         last_error = 'unknown'
         last_message = ''
-        # 总时长预算：5 个候选 × 2 轮 × (重试) × 单渠道超时，最坏能到 8 分钟，
-        # 而调度器的看门狗是 300 秒 —— 会先把这次任务当成"卡死"再踢掉。
-        # 骰主口径（2026-11-01）：「第 5 个挂了就重回第一个开始连接」——
-        # 一轮走到底不算完，要整轮重来一次（failover_full_cycles，默认 2 轮）。
-        # 只有一个候选时不做第二轮：_call_provider 内部已经重试过了，纯浪费延迟。
+        # 总时长覆盖所有候选及重试轮次。单渠道内部已重试，无需再跑第二轮。
         cycles = max(1, int(self._failover_cfg.get('full_cycles', 2) or 1))
         if len(candidates) < 2:
             cycles = 1
@@ -774,8 +753,8 @@ class LLMGateway:
                     continue
                 result = self._call_provider(provider, state, req, kind, session_key,
                                              deadline=deadline, token=token)
-                if result.ok:
-                    if cycle:
+                if result.ok or result.error_code == 'safety_limit':
+                    if cycle and result.ok:
                         logger.info('第 %d 轮才连通：%s（前一轮全军覆没后才接上）',
                                     cycle + 1, provider.name)
                     return result
@@ -815,7 +794,6 @@ class LLMGateway:
                 latency_ms=int((time.monotonic() - start) * 1000),
                 error_code=last_error, error_message=last_message,
             )
-        # 两轮都没活口
         notifications = []
         with self._lock:
             if self._operation_valid_locked(token):
@@ -1032,9 +1010,8 @@ class LLMGateway:
 
         def finish(result):
             result = _stamped(result, req.request_id)
-            # 期满路径跳过同步 SQLite 指标：busy_timeout 会让过期调用额外等 20 秒。
-            # 用有界既存日志记录；迟到 worker 也不补写，以免新增无界记录线程。
-            if result.error_code == 'budget_exhausted':
+            # 超时和本地拒绝不触发渠道熔断或额外的同步指标写入。
+            if result.error_code in ('budget_exhausted', 'safety_limit'):
                 logger.info('模型调用预算耗尽（跳过同步指标）：%s/%s', provider.name, kind)
                 return result
             # worker 只做 I/O；健康、路由、调用记录均由等待者在 epoch 内提交。
@@ -1067,7 +1044,7 @@ class LLMGateway:
         def run():
             try:
                 output.append(self._request_provider(provider, url, body, retries, deadline, start,
-                                                     req.request_id))
+                                                     req.request_id, session_key, kind))
             except Exception as exc:  # 网关线程异常也交给等待者分类
                 output.append(ModelResult(ok=False, model=provider.model,
                                           error_code=type(exc).__name__, error_message=str(exc)))
@@ -1091,7 +1068,8 @@ class LLMGateway:
                 semaphore.release()
                 return finish(budget_result())
             try:
-                threading.Thread(target=run, name='geyi-http', daemon=True).start()
+                ctx = copy_context()
+                threading.Thread(target=lambda: ctx.run(run), name='geyi-http', daemon=True).start()
             except Exception:
                 semaphore.release()
                 raise
@@ -1100,76 +1078,7 @@ class LLMGateway:
             return finish(budget_result())
         return finish(output[0])
 
-    def _request_provider(self, provider: Provider, url: str, body: dict, retries: int,
-                          deadline: float, start: float, request_id: str = '') -> ModelResult:
-        """纯 I/O。timeout 限制 connect/read 间隔，Event 等待限制调用者总等待。"""
-        last_error = 'unknown'
-        session = self._get_session()
-        for attempt in range(retries + 1):
-            remaining = deadline - time.monotonic() if deadline else None
-            if remaining is not None and remaining <= 0:
-                last_error = 'budget_exhausted'
-                break
-            # requests 的 scalar 分别用于 connect/read，不能把它当总时间。
-            # 为两个阶段分配剩余预算；DNS、多 IP、慢流仍可能越过墙钟期限。
-            timeout = provider.timeout
-            if remaining is not None:
-                phase = min(provider.timeout, remaining / 2.0)
-                timeout = (phase, phase)
-            delay = 0.0
-            resp = None
-            try:
-                resp = session.post(url, headers=self._headers(provider), json=body, timeout=timeout)
-                if deadline and time.monotonic() >= deadline:
-                    last_error = 'budget_exhausted'
-                    break
-                if resp.status_code == 200:
-                    data = resp.json()
-                    ok, content, ins, outs, cached, message = self._parse_response(provider, data)
-                    if deadline and time.monotonic() >= deadline:
-                        last_error = 'budget_exhausted'
-                        break
-                    return ModelResult(
-                        ok=ok, text=content if ok else '', model=provider.model,
-                        input_tokens=ins, output_tokens=outs, cached_tokens=cached,
-                        cache_reported=usage_reports_cache(response_usage(data)),
-                        latency_ms=int((time.monotonic() - start) * 1000),
-                        error_code='' if ok else 'empty_content', error_message=message,
-                        request_id=request_id,
-                        # 采集层观测：这次是哪个渠道/协议报的、报了什么、缓存字段走哪条路径。
-                        # 只用于落库，不参与任何判断（值本身可能是渠道乱报的）。
-                        usage_obs=usage_probe.describe(provider, provider.protocol, data))
-                last_error = f'http_{resp.status_code}'
-                if resp.status_code not in RETRYABLE_STATUS or attempt >= retries:
-                    break
-                delay = min(2 ** attempt, 4) + 0.1 * attempt
-            except requests.Timeout:
-                last_error = 'timeout'
-                delay = 0.5 + 0.5 * attempt
-            except requests.ConnectionError:
-                last_error = 'connection_error'
-                delay = 0.5 + 0.5 * attempt
-            except Exception as exc:  # noqa: BLE001
-                last_error = type(exc).__name__
-                break
-            finally:
-                if resp is not None:
-                    close = getattr(resp, 'close', None)
-                    if close is not None:
-                        close()
-            if deadline and time.monotonic() >= deadline:
-                last_error = 'budget_exhausted'
-                break
-            if attempt >= retries:
-                break
-            if deadline:
-                delay = min(delay, max(0.0, deadline - time.monotonic()))
-            time.sleep(delay)
-        if deadline and time.monotonic() >= deadline:
-            last_error = 'budget_exhausted'
-        return ModelResult(ok=False, model=provider.model,
-                           latency_ms=int((time.monotonic() - start) * 1000),
-                           error_code=last_error, error_message=last_error)
+    _request_provider = metered_request._request_provider
 
     def _resolve_url(self, provider: Provider) -> str:
         url = provider.endpoint.strip()
@@ -1204,71 +1113,7 @@ class LLMGateway:
     def _build_request_body(self, provider: Provider, req: ModelRequest) -> tuple[str, dict]:
         url = self._resolve_url(provider)
         if provider.protocol == 'anthropic':
-            system_parts = []
-            anthropic_messages = []
-            for m in req.messages:
-                role = m.get('role')
-                content = m.get('content')
-                if role == 'system':
-                    if isinstance(content, str) and content.strip():
-                        system_parts.append(content.strip())
-                    elif isinstance(content, list):
-                        for part in content:
-                            if isinstance(part, dict) and part.get('text'):
-                                system_parts.append(part['text'].strip())
-                    continue
-
-                if isinstance(content, list):
-                    converted_blocks = []
-                    for block in content:
-                        if not isinstance(block, dict):
-                            continue
-                        btype = block.get('type')
-                        if btype == 'text':
-                            converted_blocks.append({'type': 'text', 'text': block.get('text', '')})
-                        elif btype == 'image_url':
-                            img_url = block.get('image_url', {}).get('url', '')
-                            if img_url.startswith('data:'):
-                                try:
-                                    header, b64_data = img_url.split('base64,', 1)
-                                    media_type = header.split(';')[0].replace('data:', '').strip()
-                                    converted_blocks.append({
-                                        'type': 'image',
-                                        'source': {
-                                            'type': 'base64',
-                                            'media_type': media_type or 'image/jpeg',
-                                            'data': b64_data.strip(),
-                                        }
-                                    })
-                                except Exception:
-                                    converted_blocks.append({'type': 'text', 'text': '[图片]'})
-                            else:
-                                converted_blocks.append({'type': 'text', 'text': f'[图片: {img_url}]'})
-                    anthropic_messages.append({'role': role, 'content': converted_blocks})
-                else:
-                    anthropic_messages.append({'role': role, 'content': content or ''})
-
-            # Anthropic 协议要求角色严格交替：合并连续同角色消息，防止 400 roles must alternate 错误
-            merged_messages = []
-            for m in anthropic_messages:
-                if merged_messages and merged_messages[-1]['role'] == m['role']:
-                    prev = merged_messages[-1]
-                    prev_c = prev['content']
-                    curr_c = m['content']
-                    if isinstance(prev_c, str) and isinstance(curr_c, str):
-                        prev['content'] = (prev_c + '\n\n' + curr_c).strip()
-                    elif isinstance(prev_c, list) and isinstance(curr_c, list):
-                        prev['content'].extend(curr_c)
-                    elif isinstance(prev_c, list) and isinstance(curr_c, str):
-                        prev['content'].append({'type': 'text', 'text': curr_c})
-                    elif isinstance(prev_c, str) and isinstance(curr_c, list):
-                        prev['content'] = [{'type': 'text', 'text': prev_c}] + curr_c
-                else:
-                    merged_messages.append(m)
-            anthropic_messages = merged_messages
-
-            if anthropic_messages and anthropic_messages[0]['role'] == 'assistant':
-                anthropic_messages.insert(0, {'role': 'user', 'content': '...'})
+            system_parts, anthropic_messages = convert_messages(req.messages)
 
             body = {
                 'model': provider.model,
@@ -1289,7 +1134,7 @@ class LLMGateway:
             'max_tokens': req.max_tokens,
         }
         body.update(provider.extra_body)
-        return url, body
+        return url, request_thinking.openai_body(body, req.thinking_effort)
 
     def _parse_response(self, provider: Provider, data: dict) -> tuple[bool, str, int, int, int, str]:
         # usage 统一走 usage_tokens：Token 口径（总输入是否含缓存）只在这一处定义，
@@ -1757,6 +1602,10 @@ class LLMGateway:
         except (TypeError, ValueError):
             retries = 1
         for attempt in range(retries + 1):
+            safety = getattr(self.store, 'safety', None)
+            ticket = safety.reserve('', 'probe', provider.model, body) if safety else None
+            if safety and not ticket:
+                return False
             resp = None
             try:
                 resp = self._get_session().post(
@@ -1771,6 +1620,8 @@ class LLMGateway:
                     continue
                 return False
             finally:
+                if safety and ticket:
+                    safety.settle(ticket, 'probe')
                 if resp is not None:
                     close = getattr(resp, 'close', None)
                     if close is not None:
@@ -1980,8 +1831,8 @@ class RoutingLLMGateway:
                 front_names.add(name)
             # The historical `chat` wildcard intentionally covers all non-curation
             # kinds in a mixed pool. It must not opt a chat-only provider into the
-            # isolated backend lane. Old foreground image_prompt flags cannot opt a provider in either.
-            if kinds is None or bool((kinds - {'image_prompt'}) & BACKGROUND_KINDS):
+            # isolated backend lane.
+            if kinds is None or bool(kinds & BACKGROUND_KINDS):
                 back_names.add(name)
 
         def lane(names: set[str]) -> dict:
@@ -1998,7 +1849,7 @@ class RoutingLLMGateway:
             value['api_key'] = ''
             return value
 
-        front, back = lane(front_names), lane(back_names)
+        front, back = lane(personal_route.front_names_from_allowlist(config, front_names)), lane(back_names)
         back['_gateway_strict_route_kinds'] = True
         backend_failover = copy.deepcopy(back.get('failover') or {})
         backend_failover['lock_last_resort'] = False
@@ -2079,6 +1930,12 @@ class RoutingLLMGateway:
             return ModelResult(ok=False, error_code='no_provider',
                                error_message=lane.route_config_error)
         return lane.chat(req, kind=kind, session_key=session_key)
+
+    def personal_model_catalog(self) -> list[tuple[str, str]]:
+        lane = self.foreground
+        with lane._lock:
+            return [(p.name, p.model) for p, _ in lane._pairs
+                    if p.api_key and p.serves('passive')]
 
     # Compatibility API is foreground-only. Backend-aware status/UI can read the
     # explicit `.background` engine without changing legacy switch behavior.

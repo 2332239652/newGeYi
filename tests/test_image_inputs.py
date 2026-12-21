@@ -284,8 +284,25 @@ class PinnedTransportTest(unittest.TestCase):
         fake = unittest.mock.MagicMock()
         if hasattr(connection, '_ssl_wrap_socket_and_match_hostname'):
             tls_name = 'urllib3.connection._ssl_wrap_socket_and_match_hostname'
+
+            class _Wrapped(tuple):
+                """urllib3 2.3 起 connect() 读 `.socket`，2.2 及更早是二元解包。
+
+                两种形态都要满足，否则测试会随依赖版本漂移。
+                """
+
+                __slots__ = ()
+
+                @property
+                def socket(self):
+                    return self[0]
+
+                @property
+                def is_verified(self):
+                    return self[1]
+
             with patch('newGeYi.context.images.socket.socket', return_value=fake), \
-                    patch(tls_name, return_value=(fake, True)) as wrap:
+                    patch(tls_name, return_value=_Wrapped((fake, True))) as wrap:
                 conn = adapter._pool._new_conn()
                 conn.connect()
             self.assertEqual(wrap.call_args.kwargs['server_hostname'], 'images.example.test')

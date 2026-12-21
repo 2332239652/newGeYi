@@ -53,6 +53,8 @@ class IncomingMessage:
     # 各消费方按会话现读；整轮（含重试、排队）都用这一个值，免得中途开关变了
     # 导致这一轮既按剧情算又按日常算。
     story_mode_enabled: bool | None = None
+    # 到达时写入的自增行号，清空会话后也不会复用。0 表示未提前写入。
+    history_row_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,9 @@ class ModelRequest:
     # 调用方附加的小体积观测信封（数值/枚举），随本次 api_calls 落库；
     # 只允许扁平字典，正文与嵌套结构会被 providers/usage_probe.safe_observations 整份丢弃。
     observations: dict | None = None
+    # 仅调用方显式请求时，支持此档位的渠道才覆盖原思考设置。
+    thinking_effort: str = ''
+    preferred_provider: str = ''
 
 
 @dataclass(frozen=True)

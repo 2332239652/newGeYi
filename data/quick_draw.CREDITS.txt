@@ -1,0 +1,10 @@
+Quick, Draw! Dataset by Google, Inc.
+Source: https://github.com/googlecreativelab/quickdraw-dataset
+License: Creative Commons Attribution 4.0 International (CC BY 4.0)
+https://creativecommons.org/licenses/by/4.0/
+
+quick_draw.json contains selected simplified strokes with Chinese names, accepted answers and clues.
+The original metadata is omitted. The animation is scaled, styled and retimed locally.
+Each word and one-based line number in lines identifies the corresponding drawing in
+https://storage.googleapis.com/quickdraw_dataset/full/simplified/{word}.ndjson
+No endorsement by Google or the contributors is implied.

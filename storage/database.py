@@ -202,7 +202,7 @@ CREATE INDEX IF NOT EXISTS idx_mbuf_sk ON memory_buffer(session_key, id);
 CREATE TABLE IF NOT EXISTS memory_events(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_key TEXT NOT NULL, space_id TEXT NOT NULL, user_id TEXT NOT NULL,
-    summary TEXT NOT NULL, evidence_type TEXT NOT NULL,
+    summary TEXT NOT NULL, evidence_type TEXT NOT NULL, superseded_by INTEGER,
     result TEXT NOT NULL DEFAULT '', hook TEXT NOT NULL DEFAULT '', story_time TEXT NOT NULL DEFAULT '',
     version INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
 );
@@ -503,6 +503,9 @@ class SQLiteStore:
     @staticmethod
     def _migrate(conn: sqlite3.Connection) -> None:
         """老库补列：只做加法，绝不删列——升级不能把数据搞丢。"""
+        event_cols = {row[1] for row in conn.execute('PRAGMA table_info(memory_events)')}
+        if event_cols and 'superseded_by' not in event_cols:
+            conn.execute('ALTER TABLE memory_events ADD COLUMN superseded_by INTEGER')
         turn_cols = {row[1] for row in conn.execute('PRAGMA table_info(turns)')}
         if turn_cols and 'metadata' not in turn_cols:
             conn.execute("ALTER TABLE turns ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'")
@@ -593,34 +596,34 @@ class SQLiteStore:
         model: str = '',
         in_tokens: int = 0,
         out_tokens: int = 0,
-        metadata=None,
+        metadata=None, *, return_row_id: bool = False,
     ) -> int:
         if metadata is not None and not isinstance(metadata, dict):
             raise ValueError('turn metadata must be object')
         encoded = json.dumps(metadata or {}, ensure_ascii=False, sort_keys=True, allow_nan=False)
-        conn = self._conn()
-        row = conn.execute(
-            'SELECT COALESCE(MAX(seq), 0) FROM turns WHERE session_key=?', (session_key,)
-        ).fetchone()
-        seq = int(row[0]) + 1
-        conn.execute(
-            'INSERT INTO turns(session_key, seq, role, sender_id, sender_name, content, model, in_tokens, '
-            'out_tokens, created_at, metadata) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-            (session_key, seq, role, sender_id, sender_name, content, model, in_tokens, out_tokens,
-             int(time.time()), encoded),
-        )
-        # 控制单会话总行数，防止无限增长
-        conn.execute(
-            'DELETE FROM turns WHERE session_key=? AND seq <= ?',
-            (session_key, seq - KEEP_TURNS_PER_SESSION),
-        )
-        return seq
+        with self.transaction() as conn:
+            row = conn.execute(
+                'SELECT COALESCE(MAX(seq), 0) FROM turns WHERE session_key=?', (session_key,)
+            ).fetchone()
+            seq = int(row[0]) + 1
+            inserted = conn.execute(
+                'INSERT INTO turns(session_key, seq, role, sender_id, sender_name, content, model, in_tokens, '
+                'out_tokens, created_at, metadata) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                (session_key, seq, role, sender_id, sender_name, content, model, in_tokens, out_tokens,
+                 int(time.time()), encoded),
+            )
+            # 控制单会话总行数，防止无限增长
+            conn.execute(
+                'DELETE FROM turns WHERE session_key=? AND seq <= ?',
+                (session_key, seq - KEEP_TURNS_PER_SESSION),
+            )
+        return inserted.lastrowid if return_row_id else seq
 
-    def recent_turns(self, session_key: str, limit: int = 12) -> list[dict]:
+    def recent_turns(self, session_key: str, limit: int = 12, *, through_id: int | None = None) -> list[dict]:
         rows = self._conn().execute(
             'SELECT role, sender_id, sender_name, content, created_at, metadata FROM turns '
-            'WHERE session_key=? ORDER BY seq DESC LIMIT ?',
-            (session_key, limit),
+            'WHERE session_key=? AND (? IS NULL OR id<=?) ORDER BY seq DESC LIMIT ?',
+            (session_key, through_id, through_id, limit),
         ).fetchall()
         out = []
         for r in reversed(rows):
@@ -965,7 +968,6 @@ class SQLiteStore:
         return int(cur.lastrowid or 0)
 
     def find_user_fact(self, session_key: str, user_id: str, fact: str) -> Optional[dict]:
-        """按归一化文本找仍有效的事实——判重不花任何 LLM 调用。"""
         row = self._conn().execute(
             'SELECT id, fact, importance, source FROM user_facts '
             'WHERE session_key=? AND user_id=? AND fact_norm=? AND valid_to=0 LIMIT 1',
@@ -991,7 +993,7 @@ class SQLiteStore:
     def list_user_facts(self, session_key: str, user_id: Optional[str] = None,
                         limit: int = 20, include_expired: bool = False,
                         include_global: bool = False,
-                        cross_scope: bool = False) -> list[dict]:
+                        cross_scope: bool = False, newest: bool = False) -> list[dict]:
         is_priv = is_private_session_key(session_key)
         args: list = []
         if is_priv:
@@ -1035,7 +1037,7 @@ class SQLiteStore:
 
         if not include_expired:
             sql += ' AND valid_to=0'
-        sql += ' ORDER BY importance DESC, id DESC LIMIT ?'
+        sql += ' ORDER BY id DESC LIMIT ?' if newest else ' ORDER BY importance DESC, id DESC LIMIT ?'
         args.append(int(limit))
         rows = self._conn().execute(sql, tuple(args)).fetchall()
         return [{'id': r[0], 'user_id': r[1], 'fact': r[2], 'category': r[3], 'source': r[4],
@@ -1259,10 +1261,12 @@ class SQLiteStore:
         rows = [dict(zip(names, row)) for row in cur.fetchall()]
         for row in rows:
             proof = self._conn().execute(
-                'SELECT MIN(occurred_at),MAX(occurred_at) FROM memory_episode_evidence '
-                'WHERE kind=? AND entity_id=? AND record_id>0', (kind, row['id'])).fetchone()
+                'SELECT MIN(CASE WHEN record_id>0 THEN occurred_at END), MAX(occurred_at), MAX(record_id) '
+                'FROM memory_episode_evidence WHERE kind=? AND entity_id=? AND (record_id>0 OR ?)',
+                (kind, row['id'], row.get('evidence_type') == 'correction')).fetchone()
             row['occurred_at'] = proof[0] or row['created_at']
             row['last_evidence_at'] = proof[1] or row['updated_at']
+            row['last_record_id'] = proof[2] or 0
         return rows
 
     def invalidate_episode_derivatives(self, session_key: str, high: int = 0) -> None:
@@ -1517,7 +1521,7 @@ class SQLiteStore:
         而提炼按**消息量**算（每 `memory_curate_messages` 条一次）。
         小群一天几十次提炼，配额瞬间见底。
 
-        线上实测（群 1894435455，19 人，配额 40）：
+        线上实测（群 957309761，19 人，配额 40）：
 
             09-17   提炼 39 + 被动 6 + 主动 21 = 66   ★ 超配额
             09-18   提炼 33 + 被动 0 + 主动 10 = 43   ★ 超配额
@@ -1652,16 +1656,12 @@ class SQLiteStore:
                  'importance': r[4], 'archived_at': r[5], 'reason': r[6]} for r in rows]
 
     def list_facts_of_users(self, session_key: str, user_ids, limit_per_user: int = 8) -> dict:
-        """按一批 QQ 号取现有事实（提炼时喂给模型判重/失效用）。
-        私聊提炼只带私聊自身的事实；群聊提炼带本群与 global 事实。
-        返回 {user_id: [{'id': int, 'fact': str, 'scope': str}]}。
-        """
+        """提炼判重：私聊只带本会话事实，群聊带本群与 global 事实。"""
         ids = [str(u) for u in (user_ids or []) if str(u).strip()]
         if not ids:
             return {}
         marks = ','.join('?' for _ in ids)
         if is_private_session_key(session_key):
-            # 私聊提炼：只带本私聊会话的事实，严禁混入群聊与全局事实
             sql = ('SELECT id, user_id, fact, session_key FROM user_facts '
                    'WHERE session_key=? AND valid_to=0 '
                    'AND user_id IN (%s) ORDER BY importance DESC, id DESC' % marks)
@@ -1703,10 +1703,9 @@ class SQLiteStore:
             dest.close()
         return target
 
-    def dump_memory(self, limit: int = 500) -> dict:
+    def dump_memory(self, limit: int = 500, *, conn=None) -> dict:
         """把四层记忆整表读出来（导出用，按时间倒序截断）。"""
-        conn = self._conn()
-
+        conn = self._conn() if conn is None else conn
         def rows(sql: str, args: tuple = ()) -> list[dict]:
             cur = conn.execute(sql, args)
             cols = [item[0] for item in cur.description]
@@ -1738,14 +1737,15 @@ class SQLiteStore:
         }
         return data
 
-    def count_all_memory(self) -> dict:
+    def count_all_memory(self, *, conn=None) -> dict:
         """各层计数（导出表头用；不受 dump 的条数上限影响）。"""
-        conn = self._conn()
+        conn = self._conn() if conn is None else conn
         out = {}
         for label, sql in (
             ('buffer', 'SELECT COUNT(*) FROM memory_buffer'),
             ('buffer_sessions', 'SELECT COUNT(DISTINCT session_key) FROM memory_buffer'),
             ('group_summaries', 'SELECT COUNT(*) FROM group_summaries'),
+            ('summary_sessions', 'SELECT COUNT(DISTINCT session_key) FROM group_summaries'),
             ('user_facts', 'SELECT COUNT(*) FROM user_facts'),
             ('user_facts_live', 'SELECT COUNT(*) FROM user_facts WHERE valid_to=0'),
             ('self_memories', 'SELECT COUNT(*) FROM self_memories'),

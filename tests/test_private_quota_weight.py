@@ -18,6 +18,7 @@ import threading
 import time
 import types
 import unittest
+from unittest.mock import patch
 
 _SCRATCH = tempfile.mkdtemp(prefix='geyi_pquota_tests_')
 os.environ.setdefault('GEYI_DATA_DIR', _SCRATCH)
@@ -247,6 +248,33 @@ class RollbackCompatTest(_GateCase):
 
 
 class RolloverTest(_GateCase):
+    def test_midnight_during_commit_uses_one_day_for_all_counters(self):
+        key = make_msg('1000000001').session.as_text()
+        day = '20261212'
+        with patch('newGeYi.runtime.private_gate._today', return_value=day):
+            self.gate.commit(key, 12)
+        with patch('newGeYi.runtime.private_gate._today', side_effect=[day] + ['20261213'] * 4):
+            self.gate.commit(key, 10)
+        for name in ('priv.use10:' + key, 'priv.gday10'):
+            self.assertEqual(self.store.get_setting(name), day + ':22')
+        for name in ('priv.use:' + key, 'priv.gday'):
+            self.assertEqual(self.store.get_setting(name), day + ':2')
+
+    def test_failed_reset_preserves_both_representations(self):
+        key = make_msg('1000000001').session.as_text()
+        self.gate.commit(key, 12)
+        before = self.store.get_setting('priv.use:' + key)
+        write = self.store.set_setting
+
+        def fail_second(name, value):
+            if name == 'priv.use10:' + key:
+                raise OSError('fixture')
+            write(name, value)
+
+        with patch.object(self.store, 'set_setting', side_effect=fail_second), self.assertLogs(level='ERROR'):
+            self.gate.reset(key)
+        self.assertEqual(self.store.get_setting('priv.use:' + key), before)
+
     def test_counters_reset_next_day(self):
         key = 'h:qq:onebot:private:-:1111'
         self.store.set_setting('priv.use10:' + key, '19700101:120')

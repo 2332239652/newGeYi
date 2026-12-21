@@ -4,6 +4,8 @@ __pycache__/
 *$py.class
 
 # Data & database files
+# 忽略旧版私有配置残留，避免误提交。
+data/bypass_words.json
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
@@ -45,3 +47,7 @@ $RECYCLE.BIN/
 .vscode/
 *.sublime-project
 *.sublime-workspace
+
+afdian.json
+afdian-*.json
+afdian-*.tmp

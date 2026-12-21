@@ -23,6 +23,7 @@ import time
 from ..models import ModelRequest
 from ..runtime import sponsors
 from ..storage.database import SQLiteStore
+from . import private_progress
 
 logger = logging.getLogger('newGeYi.curator')
 
@@ -365,13 +366,6 @@ class MemoryCurator:
         until = float(self.store.get_setting(f'mem.fail_until:{session_key}') or 0)
         if until and time.time() < until:
             return False
-        # 尊重全局每日调用预算（提炼也算调用）
-        try:
-            today = self.store.today_stats()
-            if today['calls'] >= int(cfg.get('daily_call_budget', 999999) or 999999):
-                return False
-        except Exception:  # noqa: BLE001 - 读不到统计就不拦
-            pass
         if pending >= int(cfg.get('memory_curate_messages', 40) or 40):
             return True
         idle = float(cfg.get('memory_curate_idle_seconds', 900) or 900)
@@ -657,8 +651,8 @@ class MemoryCurator:
 
     # 这些错误说明整批前提已不成立或模型引用了不存在的 ID，纠偏重提也救不回来，不再重提
     _NO_RETRY_TAGS = ('stale', 'episode snapshot', 'forgotten', 'outside snapshot')
-    # 这些是「内容类型/频率本来就不该记」的拒绝（邀请计划、纯动作描写、群里刷屏限流），重提也不会变，不再白花一次调用
-    _FINAL_TAGS = ('rate limit', 'plan/invitation', 'only a stage direction')
+    _FINAL_TAGS = ('rate limit', 'plan/invitation', 'only a stage direction', 'unchanged progress',
+                   'unconfirmed report cannot replace', 'private progress negated')
 
     def _filter_episode_candidates(self, episode_memory, session_key, data, selected, snapshot, tail,
                                    stats, epoch):
@@ -722,12 +716,12 @@ class MemoryCurator:
         model = str(self.config.get('curate_model')
                     or self.config.get('fast_model') or '')
         last_text = ''
-        # 静态前缀（system）每轮都一样 → 进缓存；动态数据（tail）放 user。
-        # 顺序不能反：缓存只认「从头连续相同」的序列。
         system_prefix = CURATOR_SYSTEM + '\n\n' + CURATOR_RULES.format(
             assistant=self.assistant_name)
         if self.config.get('memory_episodes_enabled', True):
             system_prefix += '\n' + EPISODE_RULES
+            if _is_private_session(session_key):
+                system_prefix = private_progress.curator_rules(system_prefix)
         for attempt in (1, 2, 3):
             messages = [
                 {'role': 'system', 'content': system_prefix},
@@ -791,18 +785,18 @@ class MemoryCurator:
         以前直接 `expire_user_fact(id)` —— 模型幻觉出一个 ID 就能把**别人**的事实
         标成失效（2026-11-03 审查发现）。现在只认「刚才真的给它看过的那几条」。
         """
-        """把本批次说话人的现有事实列给模型，让它自己判重。
-
-        为什么不在本地做：线上实测的重复是**换说法**的——「跑团新人」「自称TRPG萌新，
-        刚加入群」「跑团纯萌新，想通过跑一局来了解流程」字符重合度极低，字符串相似度
-        根本抓不住；而模型一眼就知道这是同一件事。
-        代价可控：只带本批出现过的说话人，每人最多几条。
-        """
+        # 模型处理语义判重和失效。私聊也给最近事实留位置，避免高分旧事占满名额。
         per_user = int(self.config.get('memory_curate_known_facts', 5) or 0)
         if per_user <= 0:
             return '', set()
         try:
             known = self.store.list_facts_of_users(session_key, valid_ids, per_user)
+            if _is_private_session(session_key):
+                for uid, items in known.items():
+                    recent = self.store.list_user_facts(session_key, uid, limit=min(2, per_user), newest=True)
+                    recent_ids = {r['id'] for r in recent}
+                    known[uid] = ([dict(r, scope='private') for r in recent]
+                                  + [r for r in items if r['id'] not in recent_ids])[:per_user]
         except Exception:  # noqa: BLE001 - 拿不到就不带去重上下文，不影响提炼
             return '', set()
         lines: list[str] = []
@@ -819,7 +813,6 @@ class MemoryCurator:
                     lines.append('  %s：%s' % (user_id, fact))
         if not lines:
             return '', set()
-        # 上限兜一下，别让去重上下文把提示词撑大
         body = '\n'.join(lines[:60])
         return ('\n已知事实（这些**已经记过了**，若未失效不要重复记；若已失效请在 expired_fact_ids 列出其 ID）：\n'
                 + body + '\n'), allowed
@@ -847,7 +840,6 @@ class MemoryCurator:
             logger.warning('群摘要过长已丢弃（%d 字）', len(summary))
 
         # ---- 过期/失效旧事实 ----
-        # 只认「本批真的给它看过」的 ID：模型幻觉一个数字，绝不能把别人的事实标成失效。
         for fid in data.get('expired_fact_ids') or []:
             try:
                 fid_int = int(fid)
@@ -862,7 +854,6 @@ class MemoryCurator:
         is_priv = _is_private_session(session_key)
         cur_scope = 'private' if is_priv else 'group'
 
-        # ---- 群友/私聊高维印象更新（按 scope 隔离）----
         for imp in data.get('user_impressions') or []:
             if not isinstance(imp, dict):
                 continue
@@ -904,8 +895,8 @@ class MemoryCurator:
                 stats['skipped'] += 1
                 continue
             fuzzy_thresh = float(self.config.get('memory_fuzzy_dedup_threshold', 0.60))
-
-            existing = self.store.find_similar_user_fact(target_session, uid, fact, threshold=fuzzy_thresh)
+            existing = (self.store.find_user_fact(target_session, uid, fact) if is_priv else
+                        self.store.find_similar_user_fact(target_session, uid, fact, threshold=fuzzy_thresh))
             if existing:
                 self.store.touch_user_fact(existing['id'])
                 stats['skipped'] += 1
@@ -937,7 +928,8 @@ class MemoryCurator:
             if not content:
                 continue
             fuzzy_thresh = float(self.config.get('memory_fuzzy_dedup_threshold', 0.60))
-            existing_self = self.store.find_similar_self_memory(session_key, content, threshold=fuzzy_thresh)
+            existing_self = (self.store.find_self_memory(session_key, content) if is_priv else
+                             self.store.find_similar_self_memory(session_key, content, threshold=fuzzy_thresh))
             if existing_self:
                 self.store.touch_self_memory(existing_self['id'])
                 stats['skipped'] += 1

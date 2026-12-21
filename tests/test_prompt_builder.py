@@ -16,7 +16,6 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 _SCRATCH = tempfile.mkdtemp(prefix='geyi_prompt_tests_')
 os.environ['GEYI_DATA_DIR'] = _SCRATCH
@@ -213,9 +212,7 @@ class ActiveInstructionLevelTest(unittest.TestCase):
         self.assertIn('嗯嗯，还在镇口聊了会儿呢！', recent)
 
         set_story_mode(self.rt.store, session_key, uid, True)
-        # Public exports ship only the sample worldbook; exercise the same branch with synthetic lore.
-        with patch.object(builder.worldbook, 'always_entries', return_value=['A fixture inhabitant lives by the mill.']):
-            sys_prompt = builder.build(priv_msg, is_active=False)[0]['content']
+        sys_prompt = builder.build(priv_msg, is_active=False)[0]['content']
         # 防编造纪律是**常驻**的，不靠剧情开关：开关只放宽世界书条数，规则块一律不追加
         self.assertIn('严禁擅自扩写或临场编造世界书里没写的异世界设定', sys_prompt)
         # 2026-11-27 骰主：开了剧情探索也不能注入「篇幅可以舒展」这类放长提示

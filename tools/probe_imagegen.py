@@ -85,8 +85,9 @@ def scenarios(Situation):
 
 
 def build_probe_request(plan, args, nai, portraits, prompt_writer):
-    req = prompt_writer.assemble(plan, artist=args.artist or prompt_writer.DEFAULT_ARTIST)
-    req.model = nai.normalize_model(args.model)
+    model = nai.normalize_model(args.model)
+    req = prompt_writer.assemble(plan, artist=args.artist or prompt_writer.DEFAULT_ARTIST, model=model)
+    req.model = model
     req.references = [{'image': portraits.load_portrait(plan.outfit_ref), 'type': 'character',
                        'strength': args.character_strength}]
     style = portraits.load_optional_reference(args.style_reference)
@@ -146,7 +147,7 @@ def run(args) -> int:
         if index not in only:
             continue
         t0 = time.time()
-        plan, trace = writer.write(sit, session_key='probe:%d' % index)
+        plan, trace = writer.write(sit, session_key='probe:%d' % index, model=nai.normalize_model(args.model))
         write_s = time.time() - t0
         row = {'i': index, 'label': sit.label, 'stage': sit.stage, 'trace': trace, 'write_s': write_s, 'plan': plan,
                'file': '', 'gen_s': 0.0, 'error': '', 'request': None}

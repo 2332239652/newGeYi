@@ -21,6 +21,7 @@ BOOL_KEYS = {
     'private_enabled', 'private_trigger_only', 'passive_enabled', 'active_enabled', 'active_shadow', 'mention_on_at_all',
     'route_debug', 'worldbook_enabled', 'memory_enabled', 'memory_curator_enabled',
     'memory_private_enabled', 'memory_private_to_group',
+    'reaction_observe_enabled', 'reaction_active_enabled', 'reaction_with_reply_enabled',
     'image_enabled', 'emote_enabled', 'card_image_enabled', 'voice_enabled', 'rest_enabled', 'rest_private_forever',
     'panel_local_enabled',
     'galgame_enabled', 'galgame_shadow', 'galgame_owner_exempt',

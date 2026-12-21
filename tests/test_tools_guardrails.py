@@ -13,6 +13,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 os.environ.setdefault('GEYI_DATA_DIR', tempfile.mkdtemp(prefix='geyi_guard_tests_'))
 
@@ -28,6 +30,25 @@ def empty_metrics(**over):
     base = {'file_lines': {}, 'func_lines': {}, 'import_edges': [], 'ruff': {}}
     base.update(over)
     return base
+
+
+class CheckSummaryTest(unittest.TestCase):
+    def check_result(self, output):
+        check = importlib.import_module('check')
+        proc = SimpleNamespace(stdout='', stderr=output, returncode=0)
+        with patch.object(check.subprocess, 'run', return_value=proc), patch('builtins.print') as report:
+            problems = check.check_tests(SimpleNamespace(pattern='test_fixture*.py'))
+        return problems, str(report.call_args_list)
+
+    def test_no_matching_tests_cannot_pass(self):
+        self.assertTrue(self.check_result('Ran 0 tests in 0.000s\n\nOK')[0])
+        self.assertTrue(self.check_result('')[0])
+
+    def test_summary_keeps_skip_count(self):
+        problems, output = self.check_result('Ran 3 tests in 0.010s\n\nOK (skipped=1)')
+        self.assertFalse(problems)
+        self.assertIn('skipped=1', output)
+        self.assertFalse(self.check_result('Ran 1 test in 0.001s\n\nOK')[0])
 
 
 class RatchetCompareTest(unittest.TestCase):

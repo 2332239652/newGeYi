@@ -587,13 +587,6 @@ class AttentionGate:
             return GateResult(False, 'group_off')
         if self.in_quiet_hours(now):
             return self._log_denied(session_key, GateResult(False, 'quiet_hours'), now)
-        # 全局日预算：主动搭话不该把当天的调用额度吃光（被动回复优先）
-        try:
-            today = self.store.today_stats()
-            if today['calls'] >= int(cfg.get('daily_call_budget', 999999)):
-                return self._log_denied(session_key, GateResult(False, 'budget'), now)
-        except Exception:  # noqa: BLE001 - 统计读不到不该阻断主动搭话
-            pass
         # 本群额度（按群人数算）：小群被刷爆时先在这里挡住，别等全局预算被吃光
         profile = getattr(self, 'group_profile', None)
         if profile is not None:

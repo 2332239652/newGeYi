@@ -16,6 +16,8 @@ from functools import wraps
 import time
 from pathlib import Path
 
+from .config_json import ConfigWriteBlocked, encode_config, parse_config
+
 logger = logging.getLogger('newGeYi.config')
 
 PLUGIN_NAME = 'newGeYi'
@@ -28,7 +30,7 @@ DATA_DIR_NAME = 'newGeYi'
 # 2026-10-30：上一轮发了 v2.6.0 但只改了 app.json，这里还留在 2.5.0，
 # 于是日志/「歌伊状态」全都是 v2.5.0，和 GitHub 上的 tag 对不上。
 # 现在启动时会主动比对两个版本号，不一致就打 warning（见 version_mismatch）。
-PLUGIN_VERSION = '2.21.0'
+PLUGIN_VERSION = '2.27.4'
 
 # 主动搭话的“无事可说不回复”标记（模型只需输出这一行即表示忽略）
 SKIP_ACTIVE = '【歌伊忽略】'
@@ -85,7 +87,7 @@ def version_mismatch() -> str:
 
 DEFAULT_CONFIG = {
     'api_key': '',
-    'api_endpoint': 'http://localhost:8787/v1',
+    'api_endpoint': 'http://relay.example.com/v1',
     'api_protocol': 'anthropic',
     # 厂商专有请求参数，会原样合并进请求体；默认留空只发标准字段。
     # 例：用 DeepSeek 官方时关闭思考模式 {'thinking': {'type': 'disabled'}}
@@ -125,7 +127,7 @@ DEFAULT_CONFIG = {
     # 两条链分别管理冷却、故障切换和兜底。详细密钥只放在运行配置或环境变量中。
     'providers': [],
     # 后台渠道名按尝试顺序排列，最后一项为后台兜底。为空时用原有后台优先级和任务首选。
-    'background_provider_order': [],
+    'background_provider_order': [], 'foreground_provider_allowlist': [],
     'failover': {
         # 失败几次判定该渠道不可用（防抖动）。
         # 2026-11-07 从 1 改成 2：原来"一次超时就判死"，而上游偶发 60s 超时很常见
@@ -492,7 +494,7 @@ DEFAULT_CONFIG = {
     'assistant_name': '歌伊',
     # 全局附加请求头，会并进每个渠道（个别中转站要求自定义 header 时用）
     'extra_headers': {},
-    # ===== 图片理解（多模态大幅放宽）=====
+    'reaction_observe_enabled': True, 'reaction_active_enabled': True, 'reaction_with_reply_enabled': True,
     'image_enabled': True,
     'image_max_per_turn': 5,           # 每次最多附几张
     # 单张上限 4 MB。**超过会先降采样**（Pillow 压到 1568px 的 JPEG），压不下来才丢弃；
@@ -954,15 +956,6 @@ def config_locked(function):
     return locked
 
 
-class ConfigWriteBlocked(RuntimeError):
-    """配置文件不可写（磁盘上那份解析不了 / 之前解析失败过）。
-
-    为什么要有这个：`load_config` 以前遇到 JSON 语法错误会**静默返回默认值**，
-    用户发「重载设定」还会看到「✅ 已重载」，接着任何开关命令都把默认配置写回磁盘——
-    渠道和 API Key 一次全丢。现在宁可报错，也绝不覆盖一份看不懂的文件。
-    """
-
-
 # {error: 最近一次 load_config 的解析错误（空串 = 正常）, quarantined: 已存过副本的文件路径}
 _CONFIG_STATE: dict = {'error': '', 'quarantined': set()}
 
@@ -1012,11 +1005,12 @@ def load_config() -> dict:
         legacy = BASE_DIR / 'config.json'
         if legacy.exists():
             try:
-                loaded = json.loads(legacy.read_text(encoding='utf-8'))
-                if isinstance(loaded, dict):
-                    value = _migrate_legacy_keys(loaded, _deep_merge(value, loaded))
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                pass
+                loaded = parse_config(legacy.read_text(encoding='utf-8'))
+                value = _migrate_legacy_keys(loaded, _deep_merge(value, loaded))
+            except (OSError, ValueError, RecursionError) as exc:
+                _CONFIG_STATE['error'] = '旧配置读取失败（%s），未迁移' % type(exc).__name__
+                logger.error('%s', _CONFIG_STATE['error'])
+                return value
         save_config(value, force=True)
         return value
     try:
@@ -1026,15 +1020,14 @@ def load_config() -> dict:
         logger.error('配置文件读不出来（%s），本次按默认值运行', _CONFIG_STATE['error'])
         return value
     try:
-        loaded = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        reason = '%s 第 %d 行第 %d 列：%s' % (path.name, exc.lineno, exc.colno, exc.msg)
+        loaded = parse_config(raw)
+    except (ValueError, RecursionError) as exc:
+        if isinstance(exc, json.JSONDecodeError):
+            reason = '%s 第 %d 行第 %d 列：%s' % (path.name, exc.lineno, exc.colno, exc.msg)
+        else:
+            reason = '%s: 顶层必须是 JSON 对象，且数值和嵌套深度须有效' % path.name
         _CONFIG_STATE['error'] = reason
         _quarantine_config(path, reason)
-        return value
-    if not isinstance(loaded, dict):
-        _CONFIG_STATE['error'] = '%s: 顶层不是 JSON 对象' % path.name
-        logger.error('%s，本次按默认值运行', _CONFIG_STATE['error'])
         return value
     value = _migrate_legacy_keys(loaded, _deep_merge(value, loaded))
     return value
@@ -1052,10 +1045,11 @@ def save_config(value: dict, force: bool = False) -> None:
         raise ConfigWriteBlocked(
             '配置文件上次解析失败（%s），为避免覆盖你的手改内容，这次没有写盘。'
             '改好 JSON 再发「重载设定」。' % _CONFIG_STATE['error'])
+    body = encode_config(value)
     if path.exists():
         try:
-            json.loads(path.read_text(encoding='utf-8'))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            parse_config(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError, RecursionError) as exc:
             if not force:
                 raise ConfigWriteBlocked(
                     '磁盘上的 config.json 现在解析不了（%s），拒绝覆盖。'
@@ -1065,7 +1059,6 @@ def save_config(value: dict, force: bool = False) -> None:
         except OSError:
             logger.warning('配置滚动备份失败（不影响本次写入）')
     # Unique sibling temporary file: even independent processes never share a .tmp.
-    body = json.dumps(copy.deepcopy(value), ensure_ascii=False, indent=2)
     fd, name = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(path.parent))
     temp = Path(name)
     try:

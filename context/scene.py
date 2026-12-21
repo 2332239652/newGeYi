@@ -144,16 +144,34 @@ def _transaction(store):
     return store.transaction() if hasattr(store, 'transaction') else nullcontext()
 
 
+def clear_context(store, session_key: str) -> None:
+    """只清短期上下文。保留提炼缓冲，但旧内容不能重新生成状态纸条。"""
+    with store.transaction():
+        store.clear_turns(session_key)
+        generation = 'scene.generation:' + session_key
+        store.set_setting(generation, int(store.get_setting(generation, '0') or 0) + 1)
+        store.set_setting(SCENE_PREFIX + session_key, '')
+        store.set_setting(FAIL_PREFIX + session_key, '0')
+        store.set_setting('scene.reset_after:' + session_key, store.buffer_max_id(session_key))
+
+
 def _state(store, session_key: str) -> dict:
+    space = str(store.get_setting('memory.space:' + session_key, 'chat') or 'chat')
+    cleared = int(store.get_setting('scene.reset_after:' + session_key, '0') or 0)
+    if space == 'chat':
+        cleared = max(cleared, int(store.get_setting('scene.private_progress:' + session_key, '0') or 0))
     return {
+        'reset_after': cleared,
         'forget_epoch': int(store.forget_epoch()) if hasattr(store, 'forget_epoch') else 0,
         'generation': int(store.get_setting('scene.generation:' + session_key, '0') or 0),
-        'space_id': str(store.get_setting('memory.space:' + session_key, 'chat') or 'chat'),
+        'space_id': space,
     }
 
 
 def _matches(brief: dict, state: dict) -> bool:
     # 无版本的历史纸条只在未遗忘、未切换过的普通空间兼容读取。
+    if int(brief.get('covered_to') or 0) < state['reset_after']:
+        return False
     return all(brief.get(key, default) == state[key]
                for key, default in (('forget_epoch', 0), ('generation', 0), ('space_id', 'chat')))
 
@@ -187,12 +205,14 @@ def save_brief(store, session_key: str, text: str, covered_to: int, now: float |
 def is_fresh(brief: dict | None, ttl_seconds: float, now: float | None = None) -> bool:
     if not brief or not str(brief.get('text') or '').strip():
         return False
-    ts = float(brief.get('updated_at') or 0)
-    if ts <= 0:
+    try:
+        ts = float(brief.get('updated_at') or 0)
+    except (ValueError, TypeError, OverflowError):
         return False
-    if ttl_seconds <= 0:
-        return True
-    return (now or time.time()) - ts <= ttl_seconds
+    cutoff = time.time() if now is None else now
+    if not 0 < ts <= cutoff:
+        return False
+    return ttl_seconds <= 0 or cutoff - ts <= ttl_seconds
 
 
 def to_prompt(store, session_key: str, config: dict, now: float | None = None,
@@ -269,13 +289,6 @@ class SceneKeeper:
     def tick(self) -> int:
         if not self.enabled or self.gateway is None:
             return 0
-        try:
-            today = self.store.today_stats()
-            budget = int(self.config.get('daily_call_budget', 999999) or 999999)
-            if today.get('calls', 0) >= budget:
-                return 0
-        except Exception:  # noqa: BLE001 - 读不到预算就不拦
-            pass
         updated = 0
         try:
             sessions = self.store.buffer_sessions()
@@ -301,9 +314,9 @@ class SceneKeeper:
             expected = _state(self.store, session_key)
             expected_brief = get_brief(self.store, session_key)
             brief = expected_brief if expected_brief and _matches(expected_brief, expected) else None
-            watermark = int(self.store.get_setting(
-                'episode.derivation_watermark:' + session_key, '0') or 0)
-            covered = max(int((brief or {}).get('covered_to') or 0), watermark)
+            watermark = int(self.store.get_setting('episode.derivation_watermark:' + session_key, '0') or 0)
+            cleared = expected['reset_after']
+            covered = max(int((brief or {}).get('covered_to') or 0), watermark, cleared)
             pending = int(self.store.buffer_pending(session_key, covered) or 0)
         if pending <= 0:
             return False

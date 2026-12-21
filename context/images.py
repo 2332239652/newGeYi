@@ -44,6 +44,8 @@ from io import BytesIO
 from urllib.parse import unquote, urljoin, urlparse
 
 import requests
+
+from .qq_quotes import QuoteCache
 try:
     from requests.adapters import HTTPAdapter
 except ImportError:  # 裁剪过的宿主（例如离线测试桩）可能没有 adapters 子模块
@@ -313,6 +315,7 @@ class ImageContext:
         self._clock = clock
         self._lock = threading.RLock()
         # session_key -> deque[(sender_id, [refs], ts)]，只留最近几张
+        self._quotes = QuoteCache()
         self._recent: dict[str, deque] = {}
         # ref -> (data_url, ts)：下载过的图缓存起来，避免同一张反复下载
         self._cache: dict[str, tuple[str, float]] = {}
@@ -354,14 +357,10 @@ class ImageContext:
 
     # ==================== 记忆 ====================
     def remember(self, msg) -> None:
-        """消息到达时记下它的图（只记来源，等真要用了才下载）。
-
-        必须连**发送者**一起记：后来别人说「这张图怎么样」时，图是从别人的消息里
-        回溯出来的，如果只留 ref，提示词里图的归属就会错成当前说话的人。
-        """
-        if not self.config.get('image_enabled', True):
-            return
-        refs = self.extract_refs(getattr(msg, 'raw_text', '') or '')
+        """即使关闭识图也保留文字引用。"""
+        enabled = self.config.get('image_enabled', True)
+        refs = self.extract_refs(msg.raw_text) if enabled else []
+        self._quotes.remember(msg, refs, self._clock())
         if not refs:
             return
         session = msg.session.as_text()
@@ -413,24 +412,10 @@ class ImageContext:
         return float(self.config.get('group_live_window_seconds', DEFAULT_WINDOW_SECONDS)
                      or DEFAULT_WINDOW_SECONDS)
 
-    def collect(self, msg) -> dict:
-        """算出这条消息该配哪些图。
-
-        **配图不是"窗口里最近几张"那么简单**——线上实测踩过：一个 500 人群一天收
-        164 张图、图与图中位间隔 36 秒，于是「窗口内的图」几乎永远存在，
-        每一次调用手里都攥着一张图，她就变成了见图就评（用户反馈「被表情包过度吸引
-        注意力，即使意义不大」）。
-
-        所以加一道**相关性闸门**，只有三种情况才配图（其余一律不配，哪怕刚有人发过）：
-          ① 当前这条消息自带图 —— 图就是这条消息的内容；
-          ② 消息里明确提到图（图/照片/截图/这张…）—— 它在说图，回溯窗口内最近几张；
-          ③ @ 了她/叫了她名字，且图是**刚刚**发的（默认 90 秒内）—— 别人甩张图就喊她看。
-        窗口本身仍与消息窗口一致（②用的就是它），只是不再无差别地往每条消息上挂。
-
-        返回 {'items': [...], 'refs': [...], 'total': N, 'skipped': M}：
-        items 里每一项是 {'ref', 'sender_id', 'sender_name', 'ts'}，
-        按时间由近到远；refs 只是 items 的来源列表（向后兼容）。
-        """
+    def collect(self, msg, quotes=None) -> dict:
+        """先当前附图，再明确引用。只有未引用时才按提图或近期点名回溯。"""
+        if quotes is None:
+            quotes = self._quotes.resolve(msg, self.extract_refs)
         if not self.config.get('image_enabled', True):
             return {'items': [], 'refs': [], 'total': 0, 'skipped': 0}
         limit = max(0, int(self.config.get('image_max_per_turn', 5) or 0))
@@ -452,9 +437,14 @@ class ImageContext:
         # ① 当前这条自己的图永远算数（它们就是这条消息的内容）
         cur_sender = str(getattr(msg, 'sender_id', '') or '')
         cur_name = str(getattr(msg, 'sender_name', '') or '')
-        for ref in self.extract_refs(getattr(msg, 'raw_text', '') or ''):
-            _add(ref, cur_sender, cur_name, now)
-        if not items:
+        for part in getattr(msg, 'coalesced_messages', ()) or (msg,):
+            for ref in self.extract_refs(part.raw_text):
+                _add(ref, cur_sender, cur_name, now)
+        for quote in quotes:
+            if quote:
+                for ref in quote.refs:
+                    _add(ref, quote.sender_id, quote.sender_name, quote.ts)
+        if not items and not quotes:
             # ②③ 只有「在说图」或「刚被叫到且图很新」才回溯
             fresh = float(self.config.get('image_fresh_seconds', 120) or 0)
             if self._talks_about_image(msg):
@@ -578,7 +568,8 @@ class ImageContext:
         这里还会卡**总体积**：张数够但图片太大时，宁可少发几张，
         也不能把一次请求撑成超时（实测 3 张 1.1MB 的图必超时）。
         """
-        plan = self.collect(msg)
+        quotes = self._quotes.resolve(msg, self.extract_refs)
+        plan = self.collect(msg, quotes)
         budget = int(self.config.get('image_total_max_bytes', DEFAULT_TOTAL_MAX_BYTES) or 0)
         urls: list[str] = []
         items: list[dict] = []
@@ -600,7 +591,7 @@ class ImageContext:
             urls.append(data_url)
             items.append(item)
             used += size
-        return {'urls': urls, 'items': items, 'total': plan['total'],
+        return {'urls': urls, 'items': items, 'quotes': quotes, 'total': plan['total'],
                 'skipped': max(0, plan['total'] - len(urls))}
 
     def images_for(self, msg) -> list[str]:
@@ -914,3 +905,4 @@ class ImageContext:
     def clear_session(self, session_key: str) -> None:
         with self._lock:
             self._recent.pop(session_key, None)
+        self._quotes.clear(session_key)

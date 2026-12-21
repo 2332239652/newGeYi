@@ -26,7 +26,7 @@ from newGeYi.routing.commands import CommandRouter  # noqa: E402
 from newGeYi.routing.private_active import KEY_CONSENT  # noqa: E402
 from newGeYi.routing.message_router import MessageRouter  # noqa: E402
 
-BOT = '9857f8fabcf9aba3ca4eb5f83cc3b727'
+BOT = '53da3460cc454e12667452872284f47d'
 OWNER = '1364901114'
 STRANGER = '1000000002'
 
@@ -156,7 +156,7 @@ class PrivateDirectedTest(unittest.TestCase):
         """群聊的克制口径不能跟着改：没人叫她就不该抢话。"""
         rt = FakeRuntime(active_allow=False)
         router = MessageRouter(rt)
-        router.route(make_msg('今天好热啊', is_group=True, target='1438292835'))
+        router.route(make_msg('今天好热啊', is_group=True, target='1013491196'))
         self.assertEqual(rt.scheduler.kinds, [])
 
     def test_private_disabled_stays_silent(self):
@@ -186,12 +186,12 @@ class PrivatePromptTest(unittest.TestCase):
         self.assertIn('只有你们两个人', system)
 
     def test_group_current_message_has_no_private_note(self):
-        msg = make_msg('歌伊在吗', is_group=True, target='1438292835',
-                       sender_id=OWNER, sender_name='歌靡')
+        msg = make_msg('歌伊在吗', is_group=True, target='1013491196',
+                       sender_id=OWNER, sender_name='示例昵称')
         messages = self.rt.prompt_builder.build(msg)
         system = messages[0]['content']
         current = messages[-1]['content']
-        self.assertTrue(current.startswith('歌靡(1364901114)：'), current)
+        self.assertTrue(current.startswith('示例昵称(1364901114)：'), current)
         self.assertNotIn('这是私聊', current)
         self.assertNotIn('这是私聊', system)
 
@@ -207,7 +207,7 @@ class PrivatePromptTest(unittest.TestCase):
         }
         repo._touch = lambda data: None
         private_block = repo.build_block(make_msg('在吗', is_group=False, target=STRANGER))
-        group_block = repo.build_block(make_msg('在吗', is_group=True, target='1438292835'))
+        group_block = repo.build_block(make_msg('在吗', is_group=True, target='1013491196'))
         self.assertIn('你和对方最近聊过什么', private_block)
         self.assertNotIn('这个群最近发生过什么', private_block)
         self.assertIn('【对方的印象卡片', private_block)

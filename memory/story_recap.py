@@ -375,13 +375,6 @@ class StoryRecapKeeper:
     def tick(self) -> int:
         if not self.enabled or self.gateway is None:
             return 0
-        try:
-            today = self.store.today_stats()
-            budget = int(self.config.get('daily_call_budget', 999999) or 999999)
-            if today.get('calls', 0) >= budget:
-                return 0
-        except Exception:  # noqa: BLE001
-            pass
         done = 0
         for session_key, space_id in self.pending()[:BATCH_PER_TICK]:
             if self._stop.is_set():

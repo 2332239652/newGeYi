@@ -1,5 +1,5 @@
 # -*- encoding: utf-8 -*-
-"""画面导演：让前台模型顺着歌伊「此刻的处境」写 NovelAI V5 提示词，再过本地约束。
+"""画面导演：让后台模型顺着歌伊「此刻的处境」写 NovelAI V5 提示词，再过本地约束。
 
 画面导演与参考图分工：
 - **角色属性交给精确参考**（见 portraits.py）：画面只写动作、表情、镜头、场景、光线与道具。
@@ -19,13 +19,15 @@ import re
 from dataclasses import dataclass
 
 from ..models import ModelRequest
+from . import v5_prompt
 from .client import SIZES, ImageRequest
+from .outfit import CONFLICT, WRITER_RULE, plan_conflicts
 from .portraits import DEFAULT_PORTRAIT, describe_for_prompt, normalize_key
 from .situation import Situation
 
 logger = logging.getLogger('newGeYi.imagegen.writer')
 
-KIND = 'image_prompt'    # 网关调用类型（后台通道，见 providers/llm_gateway.BACKGROUND_KINDS）
+KIND = 'image_prompt'    # 跟随前台渠道，单独标记用量
 
 # 画师串：骰主确认沿用 V4.5 实测预设 7，V5 参考图会覆盖画风与服装细节。
 DEFAULT_ARTIST = ('artist:tianliang_duohe_fangdongye, artist:wlop, artist:ask_(askzy), artist:ciloranko, '
@@ -51,13 +53,23 @@ __PORTRAITS__
 2. **例外**：只有这一刻换了衣服且没有对应的立绘（如睡裙、雨披、围裙），才在 outfit_note 里用英文写衣服。outfit_ref 仍选最接近的一款。
    **必须有依据**才换：处境里写了她在睡前/洗漱后/换衣服，或对方明确点名了某种衣着。没有依据就留空——不要自作主张给她换睡裙；「自拍/看看你现在的样子」不等于换衣服。
 3. 只写画面：动作姿势、表情、镜头景别与角度、场景与背景、光线与时间、天气、手里的小物件和身边的小动物。
-4. 画面必须是「她此刻真的会发生的事」，从处境里取材（时间、她醒着还是快睡了、对话里的事、她刚说的话、今天的小事）；不要编造处境里没有的人物；
+4. 用户明确指定画面时，优先忠实保留她的动作、场景、光线和构图，聊天上下文只补缺项。自拍或主动配图才优先取材于「她此刻真的会发生的事」，从处境里取材（时间、她醒着还是快睡了、对话里的事、她刚说的话、今天的小事）；不要编造处境里没有的人物；
    对方不入画，需要时用「looking at viewer」表现她在对着对方。
 5. 不要出现任何现代物件：手机、电脑、屏幕、相机；对方想要「自拍」时，画成她面向镜头的近景/半身像（upper body, looking at viewer），不要写 selfie。
 6. 写法：自然语言短句为主（英文），少量 danbooru 标签做镜头/构图锚点（upper body, from side, looking at viewer, cowboy shot, depth of field 等）；
    总长 ≤ 70 词；不要写画质词（masterpiece/best quality 之类，代码会处理）；不要写画师名。
-7. 构图要有故事感，不要千篇一律的「站着对镜头微笑」。**镜头至少是 upper body 或 cowboy shot，并让上半身的服装露出来**——脸部特写（close-up / portrait）会让参考图的服装和发色失真，
+7. 构图要有故事感，不要千篇一律的「站着对镜头微笑」。有明确镜头要求（全身、远景、特写、侧面等）就照写；没有要求时才按画面目的选景别，自拍默认 upper body 或 cowboy shot。特写注意参考图的衣着可能不完整，
    只有表情本身就是重点时才用，且要写明服装可见的构图（比如 close-up on face and shoulders）。
+
+【分镜规则：先选发生的一瞬，再落笔】
+- 有明确画面就忠实保留它。信息少时，从她眼下的地点、对话和世界观找一个可见动作，背景、景别与光线只补到能看懂这个动作。\
+无依据不加固定场景、潮流画法、指定光色、额外人物或非必要道具。
+- 主动作由「谁做、接触点在哪里、动作结果是什么」组成。接触点只在道具或肢体确实入画时交代，不必替画外的手分配事情、\
+不强求复杂手势。用短标签定关键物体、景别和机位；物体与人的空间关系用一句简洁英文说明，同时只留一套不冲突的景别。
+- 光线要跟场景一致。需要它讲故事时，说明从哪来、照亮什么；信息不足就留白，不替每张图指定逆光、虚化或特定调色。\
+检查主体和动作在所选裁切范围内看得清。
+- 反向只补当前画面最可能发生的可见错误。有遮挡风险就针对「遮挡」而不是否定物件；想保留某种纹理、画中文字或特定构图时，\
+不要又在反向排除它。基础画质和既有分级继续交给程序，不手抄一遍。没有具体风险，额外反向可留空。
 
 【输出】只输出一个 JSON 对象（第一个字符是 {，最后一个字符是 }，不要代码围栏、不要解释），字段：
 {"decline": false, "decline_reason": "", "outfit_ref": "standard|travel|ceremony|casual",
@@ -98,6 +110,8 @@ class ScenePlan:
     negative: str = ''
     scene_cn: str = ''
     raw: str = ''
+    role_caption: str = ''
+    role_position: str = ''
 
 
 def extract_json(text: str):
@@ -136,7 +150,11 @@ def parse_plan(text: str) -> ScenePlan | None:
         return None
     shape = str(data.get('shape') or 'portrait').strip().lower()
     rating = str(data.get('rating') or 'general').strip().lower()
+    caption = data.get('role_caption')
+    position = data.get('role_position')
     return ScenePlan(
+        role_caption=' '.join(caption.split()) if isinstance(caption, str) else '',
+        role_position=position if position in ('left', 'center', 'right') else '',
         decline=bool(data.get('decline')), decline_reason=' '.join(str(data.get('decline_reason') or '').split())[:120],
         outfit_ref=normalize_key(data.get('outfit_ref')), outfit_note=' '.join(str(data.get('outfit_note') or '').split()),
         rating=rating if rating in _RATINGS else 'general', shape=shape if shape in SIZES else 'portrait',
@@ -156,14 +174,16 @@ def validate(plan: ScenePlan, stage: int, allow_intimate: bool = True) -> str:
         return 'prompt 为空'
     if len(plan.prompt.split()) > 110:
         return 'prompt 太长（≤70 词）'
-    text = f'{plan.prompt}, {plan.outfit_note}'
+    if len(plan.role_caption) > 200 or len(plan.role_caption.split()) > 24:
+        return 'role_caption 只写简短的英文角色局部标签'
+    text = f'{plan.prompt}, {plan.outfit_note}, {plan.role_caption}'
     term = _has(text, _HARD_BAN)
     if term:
         return f'含不允许的内容「{term}」（裸露/性相关/未成年向）'
     term = _has(text, _MODERN)
     if term:
         return f'含现代物件「{term}」：她的世界没有手机电脑，自拍请写成面向镜头的近景'
-    if re.search(r'rating\s*:', plan.prompt, re.I):
+    if re.search(r'rating\s*:', f'{plan.prompt}, {plan.role_caption}', re.I):
         return 'prompt 里不要写 rating 标签（代码会加）'
     stage = int(stage)
     term = _has(text, _TIER_INTIMATE)
@@ -179,17 +199,58 @@ def validate(plan: ScenePlan, stage: int, allow_intimate: bool = True) -> str:
     return ''
 
 
-def assemble(plan: ScenePlan, artist: str = DEFAULT_ARTIST, uc: str = DEFAULT_UC) -> ImageRequest:
+# Only explicit request phrases may introduce these changes; never infer them from chat or image-model output.
+_BARE_LEGS = re.compile(r'裸腿|光腿|露腿|露出双腿|\bbare legs\b', re.I)
+_SLENDER_ADULT = re.compile(
+    r'少女体型|少女体态|青春纤细|纤细的成年体态|\bslender adult proportions\b', re.I,
+)
+_NEGATED_CUE = re.compile(r'(?:不|不要|不用|避免|别)(?:让|画成|画出)?(?:她|歌伊)?\s*$|\b(?:no|not|without)\s*$', re.I)
+
+
+def _explicit(cue: re.Pattern, scene: str) -> bool:
+    return any(not _NEGATED_CUE.search(scene[:match.start()]) for match in cue.finditer(scene))
+
+
+_BODY_TERMS = ('bare legs', 'bare leg', 'bare thighs', 'exposed legs', 'bare legged', 'slender', 'petite',
+               'youthful', 'young girl', 'childlike', 'teenage', 'adolescent', 'teen', 'leggy',
+               'curvy', 'body shape', 'proportions')
+_ROLE_IDENTITY = ('hair', 'eye color', 'iris color', 'blue eyes', 'green eyes', 'brown eyes',
+                  'geyi', 'identity', 'face shape', 'nun', 'girl', 'woman', 'female')
+_ROLE_OUTFIT = re.compile(r'\b(?:bare[- _]+legs?|bare[- _]+thighs|barefoot|bare[- _]+feet|exposed[- _]+legs)\b', re.I)
+
+
+def _local_role(plan: ScenePlan, requested_scene: str, locked_outfit: bool) -> str:
+    caption = [tag.strip() for tag in plan.role_caption.split(',') if tag.strip()]
+    tags = [tag for tag in caption if not _has(tag.replace('-', ' '), _BODY_TERMS + _ROLE_IDENTITY)]
+    if not locked_outfit and _explicit(_BARE_LEGS, requested_scene):
+        tags.append('bare legs')
+    if _explicit(_SLENDER_ADULT, requested_scene):
+        tags.append('slender adult proportions')
+    return ', '.join(dict.fromkeys(tags))
+
+
+def assemble(plan: ScenePlan, artist: str = DEFAULT_ARTIST, uc: str = DEFAULT_UC, *,
+             model: str = '', requested_scene: str = '', locked_outfit: bool = False) -> ImageRequest:
     """拼接画师串、分级、明确的换装和画面。角色属性由精确参考负责。"""
-    parts = [artist.strip().rstrip(','), f'rating:{plan.rating}']
+    artist = artist.strip().rstrip(',')
+    tail = ''
+    extra = [t.strip() for t in plan.negative.split(',') if t.strip()]
+    negative = ', '.join(dict.fromkeys(extra[:5] + [uc]))
+    caption = position = ''
+    if model.startswith('nai-diffusion-5-'):
+        if requested_scene:
+            caption = _local_role(plan, requested_scene, locked_outfit)
+            position = plan.role_position
+        artist, tail, negative = v5_prompt.compose(artist, plan.prompt, extra, uc, requested_scene, caption)
+    parts = [artist, f'rating:{plan.rating}']
     prompt = re.sub(r'(?i)\b(1girl|solo)\b\s*,?\s*', '', plan.prompt).strip()
     if plan.outfit_note:
         parts.append(plan.outfit_note.rstrip(','))
     parts.append(prompt.rstrip(','))
-    extra = [t.strip() for t in plan.negative.split(',') if t.strip()][:5]
-    negative = ', '.join(dict.fromkeys(extra + [uc]))
+    parts.append(tail)
     width, height = SIZES.get(plan.shape, SIZES['portrait'])
-    return ImageRequest(prompt=', '.join(p for p in parts if p), negative=negative, width=width, height=height)
+    return ImageRequest(prompt=', '.join(p for p in parts if p), negative=negative, width=width, height=height,
+                        role_caption=caption, role_position=position)
 
 
 # ---- 没有上下文时的「房间自拍」占位（骰主 2026-11-22 定）：不调模型，直接按时段和心情拼一条简单的 ----
@@ -216,8 +277,14 @@ def placeholder_plan(situation: Situation) -> ScenePlan:
                      scene_cn='房间里的简单自拍（没有上下文时的占位）')
 
 
-def build_messages(situation: Situation, retry_note: str = '') -> list:
+def build_messages(
+    situation: Situation, retry_note: str = '', *, locked_outfit: bool = False, model: str = '',
+) -> list:
     system = SYSTEM_PROMPT.replace('__PORTRAITS__', describe_for_prompt())
+    if model.startswith('nai-diffusion-5-'):
+        system = system.replace('最多 5 个短 tag', '最多 4 个短 tag') + v5_prompt.SCENE_WRITER_RULES
+    if locked_outfit:
+        system += WRITER_RULE
     user = situation.describe() + '\n\n请写这一刻的画面提示词。'
     if retry_note:
         user += f'\n\n【上一次不合格：{retry_note}。请重写。】'
@@ -225,21 +292,24 @@ def build_messages(situation: Situation, retry_note: str = '') -> list:
 
 
 class PromptWriter:
-    """调前台模型写计划；两次内写不出合格的返回 None（调用方不画图，不要拿一张「随便什么」的图顶上）。"""
+    """调后台模型写计划；两次内写不出合格的返回 None（调用方不画图，不要拿一张「随便什么」的图顶上）。"""
 
-    def __init__(self, gateway, max_tokens: int = 3000, temperature: float = 0.8, allow_intimate: bool = True):
+    def __init__(self, gateway, max_tokens: int = 6000, temperature: float = 0.8, allow_intimate: bool = True):
         self.gateway = gateway
         self.allow_intimate = allow_intimate
         self.max_tokens = max_tokens
         self.temperature = temperature
 
-    def write(self, situation: Situation, session_key: str = '') -> tuple[ScenePlan | None, list]:
+    def write(
+        self, situation: Situation, session_key: str = '', *, locked_outfit: bool = False, model: str = '',
+    ) -> tuple[ScenePlan | None, list]:
         """返回 (计划或 None, 过程日志[(尝试序号, 原因/ok)])。"""
         trace, note = [], ''
         for attempt in range(1, 3):
-            req = ModelRequest(messages=build_messages(situation, note), model='',
+            messages = build_messages(situation, note, locked_outfit=locked_outfit, model=model)
+            req = ModelRequest(messages=messages, model='',
                                temperature=self.temperature,
-                               max_tokens=self.max_tokens)
+                               max_tokens=self.max_tokens, thinking_effort='max')
             try:
                 reply = self.gateway.chat(req, kind=KIND, session_key=session_key)
             except Exception as exc:  # noqa: BLE001
@@ -254,6 +324,17 @@ class PromptWriter:
                 note = '输出不是合法 JSON，只输出要求的 JSON 对象'
                 trace.append((attempt, note))
                 continue
+            if locked_outfit and plan.decline:
+                trace.append((attempt, '显式换装请求被画面导演婉拒'))
+                return None, trace
+            if not (model.startswith('nai-diffusion-5-') and situation.request):
+                plan.role_caption = plan.role_position = ''
+            if locked_outfit and not plan.decline and (
+                plan_conflicts(plan) or _ROLE_OUTFIT.search(plan.role_caption)
+                or _explicit(_BARE_LEGS, situation.request)
+            ):
+                trace.append((attempt, CONFLICT))
+                return None, trace
             reason = validate(plan, situation.stage, self.allow_intimate)
             if reason:
                 note = reason

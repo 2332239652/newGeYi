@@ -590,7 +590,7 @@ class ServiceTest(unittest.TestCase):
 
     def test_owner_gets_no_relation_block_but_sees_secrets(self):
         pb = self.rt.prompt_builder
-        msg = make_msg('你有哥哥吗', sender_id=OWNER, name='歌靡')
+        msg = make_msg('你有哥哥吗', sender_id=OWNER, name='示例昵称')
         text = pb.build(msg)[0]['content']
         self.assertNotIn('【此刻你与对方的关系', text)
         self.assertIn('失踪', text)

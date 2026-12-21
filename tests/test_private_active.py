@@ -19,7 +19,7 @@ from newGeYi.routing.private_active import (  # noqa: E402
     PrivateActivePlanner, PrivateActiveService,
 )
 
-SESSION = '9857f8fabcf9aba3ca4eb5f83cc3b727:qq:onebot:private:-:1000000002'
+SESSION = '53da3460cc454e12667452872284f47d:qq:onebot:private:-:1000000002'
 UID = '1000000002'
 HOUR = 3600.0
 DAY = 86400.0
@@ -564,7 +564,7 @@ class FakeRelationship:
 class _Msg:
     def __init__(self, text, target):
         from newGeYi.models import IncomingMessage, SessionKey
-        self.session = SessionKey(bot_hash='9857f8fabcf9aba3ca4eb5f83cc3b727', platform='qq',
+        self.session = SessionKey(bot_hash='53da3460cc454e12667452872284f47d', platform='qq',
                                   sdk='onebot', session_type='private', host_id='-', target_id=target)
         self.message_id = '1'
         self.sender_id = target

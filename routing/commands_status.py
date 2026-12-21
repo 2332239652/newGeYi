@@ -79,7 +79,6 @@ class StatusCommands:
         """状态的文字行：第一行是标题，其余是「标签: 值」。文字版和图片卡片共用，所以两者信息必然一致。"""
         cfg = self.r.config
         today = self.r.store.today_stats()
-        budget = int(cfg.get('daily_call_budget', 999999))
         state = {
             'private': '开' if cfg.get('private_enabled') else '关',
             'passive': '开' if cfg.get('passive_enabled') else '关',
@@ -105,7 +104,7 @@ class StatusCommands:
             self._status_rest_line(msg),
             self._status_queue_line(),
             self._token_line(today),
-            f'今日调用: {today["calls"]}/{budget} | 主动搭话: {today["active_calls"]} 次',
+            f'今日调用（全部）: {today["calls"]} | 主动搭话: {today["active_calls"]} 次',
             f'触发词: {", ".join(cfg.get("triggers", [])) or "歌伊"}',
         ]
 
@@ -191,8 +190,6 @@ class StatusCommands:
 
     def _usage_lines(self, msg: IncomingMessage) -> list[str]:
         today = self.r.store.today_stats()
-        budget = int(self.r.config.get('daily_call_budget', 999999))
-        out_budget = int(self.r.config.get('daily_output_token_budget', 99999999))
         input_tokens = int(today.get('input_tokens') or 0)
         output_tokens = int(today.get('output_tokens') or 0)
         total_tokens = int(today.get('total_tokens') or 0)
@@ -200,10 +197,9 @@ class StatusCommands:
         lines = [
             '今日合计 %s tokens（输入 %s + 输出 %s）' % (
                 fmt_tokens(total_tokens), fmt_tokens(input_tokens), fmt_tokens(output_tokens)),
-            '调用 %s/%s 次（成功 %s / 失败 %s），输出 %s/%s tokens' % (
-                fmt_tokens(today['calls']), fmt_tokens(budget),
-                fmt_tokens(today.get('ok_calls')), fmt_tokens(today.get('failed_calls')),
-                fmt_tokens(output_tokens), fmt_tokens(out_budget)),
+            '调用 %s 次（成功 %s / 失败 %s），输出 %s tokens' % (
+                fmt_tokens(today['calls']), fmt_tokens(today.get('ok_calls')),
+                fmt_tokens(today.get('failed_calls')), fmt_tokens(output_tokens)),
             # 缓存命中率是省钱改造的尺子。分母是**含缓存的全部输入**（网关已归一），
             # 0% 时补一句"未上报"，否则分不清是渠道没透传还是真没命中。
             '输入里缓存命中 %s（%s）%s' % (

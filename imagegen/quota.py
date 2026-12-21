@@ -7,7 +7,7 @@
 - 用户额度按**本地周**（周一 00:00 起算）、主动配图按**本地日期**，都按**人**（QQ 号）计，群聊和私聊共用同一份。
 
 计数存 settings：`imagegen.user:<uid>` = `<本周周一YYYYMMDD>:n`，
-`imagegen.proactive:<uid>` = `YYYYMMDD:n`。读-改-写由调用方持锁；
+`imagegen.proactive:<uid>` = `YYYYMMDD:n`。两类额度均使用 SQLite 写事务；
 `reserve` 先占位再生图，失败/婉拒 `release` 退回——生图要二十多秒，不先占位的话连发几条能突破额度。
 """
 
@@ -59,28 +59,42 @@ def _used(store, key: str, now: float, period=_today) -> int:
     return _int(count) if stamp == period(now) else 0
 
 
-def _bump(store, key: str, delta: int, now: float, period=_today) -> int:
-    used = max(0, _used(store, key, now, period) + delta)
-    store.set_setting(key, f'{period(now)}:{used}')
-    return used
-
-
 def used_this_week(store, uid, now: float | None = None) -> int:
     return _used(store, KEY_USER + str(uid), time.time() if now is None else now, _this_week)
 
 
-def reserve(store, uid, limit, now: float | None = None) -> bool:
-    """占一个名额；`limit=None` 不限（仍然记数，方便看用量）。额度用完返回 False。"""
-    now = time.time() if now is None else now
-    key = KEY_USER + str(uid)
-    if limit is not None and _used(store, key, now, _this_week) >= int(limit):
-        return False
-    _bump(store, key, 1, now, _this_week)
+def reserve(store, uid, limit, now: float | None = None, *, units: int = 1) -> bool:
+    """一次事务占用指定次数；None 不限，但仍记账。"""
+    if units not in (1, 2):
+        raise ValueError('invalid image quota units')
+    return _reserve(store, KEY_USER + str(uid), limit, now, units, _this_week)
+
+
+def _reserve(store, key, limit, now, units, period):
+    stamp = period(time.time() if now is None else now)
+    with store.transaction():
+        current, _, count = str(store.get_setting(key) or '').partition(':')
+        if current > stamp:
+            return False  # 旧请求不能覆盖新周期的用量。
+        used = _int(count) if current == stamp else 0
+        if limit is not None and used + units > int(limit):
+            return False
+        store.set_setting(key, f'{stamp}:{used + units}')
     return True
 
 
-def release(store, uid, now: float | None = None) -> None:
-    _bump(store, KEY_USER + str(uid), -1, time.time() if now is None else now, _this_week)
+def release(store, uid, now: float | None = None, *, units: int = 1) -> None:
+    if units not in (1, 2):
+        raise ValueError('invalid image quota units')
+    _release(store, KEY_USER + str(uid), now, units, _this_week)
+
+
+def _release(store, key, now, units, period):
+    stamp = period(time.time() if now is None else now)
+    with store.transaction():
+        current, _, count = str(store.get_setting(key) or '').partition(':')
+        if current == stamp:
+            store.set_setting(key, f'{stamp}:{max(0, _int(count) - units)}')
 
 
 def proactive_used(store, uid, now: float | None = None) -> int:
@@ -88,13 +102,8 @@ def proactive_used(store, uid, now: float | None = None) -> int:
 
 
 def reserve_proactive(store, uid, limit: int, now: float | None = None) -> bool:
-    now = time.time() if now is None else now
-    key = KEY_PROACTIVE + str(uid)
-    if _used(store, key, now) >= int(limit):
-        return False
-    _bump(store, key, 1, now)
-    return True
+    return _reserve(store, KEY_PROACTIVE + str(uid), limit, now, 1, _today)
 
 
 def release_proactive(store, uid, now: float | None = None) -> None:
-    _bump(store, KEY_PROACTIVE + str(uid), -1, time.time() if now is None else now)
+    _release(store, KEY_PROACTIVE + str(uid), now, 1, _today)

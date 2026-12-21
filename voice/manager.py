@@ -284,7 +284,8 @@ class VoiceManager:
         else:
             b64_clean = b64
 
-        if not b64_clean:
+        safety = getattr(self, 'safety', None)
+        if not b64_clean or (safety and not safety.send(session_type, tid)):
             return False
 
         # 方式 1: 直接通过 OneBot 11 HTTP API 投递标准 JSON（彻底杜绝 url="None" 异常与 [程心自定义] 标签）
@@ -325,6 +326,8 @@ class VoiceManager:
         # 方式 2: 退回平台 event 接口
         cq_code = f"[CQ:record,file=base64://{b64_clean}]"
         if event is not None:
+            if url and safety and not safety.send(session_type, tid):
+                return False
             try:
                 if hasattr(event, "send"):
                     response = event.send(session_type, int(tid), cq_code)
@@ -425,7 +428,7 @@ class VoiceManager:
                     logger.debug("语音合成未产出有效音频数据: %s", info.get("error", "未知"))
                     return
                 self._note_health(True)
-
+                spoken_text = info.get("spoken_text") or japanese_text
                 # 串行化最终校验与发送/记冷却，跨会话同一目标也不会同时穿过冷却。
                 with self._send_lock:
                     if not valid():
@@ -438,7 +441,7 @@ class VoiceManager:
                 logger.info(
                     "成功发送原声语音 [%s|%s]: %s (耗时: %sms)",
                     norm_emotion,
-                    japanese_text,
+                    spoken_text,
                     session_key,
                     info.get("latency_ms", 0),
                 )
@@ -446,7 +449,7 @@ class VoiceManager:
                 # 回调持久化上下文记忆
                 if on_success:
                     try:
-                        on_success(session_key, norm_emotion, japanese_text)
+                        on_success(session_key, norm_emotion, spoken_text)
                     except Exception as ex:
                         logger.warning("语音发送成功后回调异常: %s", ex)
 

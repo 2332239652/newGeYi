@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 # 语气：决定颜色。ok 正常/绿，bad 异常/红，warn 提醒/金，muted 次要/灰，空串＝正文色
@@ -62,6 +63,9 @@ class Card:
     sections: list[Section] = field(default_factory=list)
     footer: str = ''                                 # 末尾一行小字（用法提示等）
     text: str = ''                                   # 降级用的文字版（指令原有的输出）
+    # 互动卡片延迟到确认需要发图时才绘制。送达结果只用于本轮交互，不写记忆。
+    picture: Callable[[], bytes] | None = None
+    on_delivery: Callable[[bool], None] | None = None
     is_card = True                                   # 登记表按这个标记识别「这是卡片」（不 import 本类，避免循环依赖）
 
     def to_text(self) -> str:

@@ -12,9 +12,12 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import time
+from contextlib import closing
+from pathlib import Path
 
-from ..config import PLUGIN_VERSION, get_data_dir, get_state_dir
+from ..config import PLUGIN_VERSION, get_state_dir
 
 CLIP = 200  # 单条内容在文本里的显示上限（完整内容在快照里）
 
@@ -46,13 +49,21 @@ def _num(value) -> str:
         return '?'
 
 
-def _unique_path(folder: str, stem: str, suffix: str) -> str:
-    path = os.path.join(folder, stem + suffix)
-    index = 1
-    while os.path.exists(path):
-        path = os.path.join(folder, '%s-%d%s' % (stem, index, suffix))
+def _reserve_paths(folder: str, stamp: str) -> tuple[str, str]:
+    """同秒并发或已有单边文件时，文本和快照共用下一个可用编号。"""
+    index = 0
+    while True:
+        tag = f'{stamp}-{index}' if index else stamp
         index += 1
-    return path
+        snapshot = os.path.join(folder, f'记忆快照-{tag}.sqlite3')
+        text = os.path.join(folder, f'记忆导出-{tag}.txt')
+        if os.path.exists(text):
+            continue
+        try:
+            with open(snapshot, 'xb'):
+                return snapshot, text
+        except FileExistsError:
+            continue
 
 
 def _group(rows: list, key: str = 'session_key') -> list:
@@ -72,7 +83,7 @@ def _render(data: dict, counts: dict, meta: dict, clip: int = CLIP) -> str:
     add('=' * 60)
     add('导出时间: %s' % meta.get('exported_at', '—'))
     add('插件版本: %s' % meta.get('version', '?'))
-    add('数据目录: %s' % meta.get('data_dir', '?'))
+    add('数据目录: %s' % meta.get('state_dir', '?'))
     add('数据库:   %s' % meta.get('db_path', '?'))
     add('快照文件: %s' % meta.get('snapshot', '?'))
     add('')
@@ -82,11 +93,11 @@ def _render(data: dict, counts: dict, meta: dict, clip: int = CLIP) -> str:
 
     l2_live = counts.get('user_facts_live', 0)
     l2_dead = max(0, counts.get('user_facts', 0) - l2_live)
-    add('--- 各层计数 ---')
+    add('--- 各层计数（快照总数，正文各层最多展示 %d 条）---' % meta.get('limit', 500))
     add('L0 原始缓冲   %5d 条 · %d 个会话（只用来攒批提炼，不直接进 prompt）'
         % (counts.get('buffer', 0), counts.get('buffer_sessions', 0)))
     add('L1 群摘要     %5d 条 · %d 个会话（只放公共事件）'
-        % (counts.get('group_summaries', 0), len(_group(data.get('group_summaries') or []))))
+        % (counts.get('group_summaries', 0), counts.get('summary_sessions', 0)))
     add('L2 用户事实   %5d 条（在效 %d / 已失效 %d）'
         % (counts.get('user_facts', 0), l2_live, l2_dead))
     add('L3 自身记忆   %5d 条（在效 %d）'
@@ -225,11 +236,18 @@ def export_memory(store, config: dict, worldbook=None, channel: str = '',
     os.makedirs(folder, exist_ok=True)
     stamp = time.strftime('%Y%m%d-%H%M%S')
 
-    snapshot = _unique_path(folder, '记忆快照-%s' % stamp, '.sqlite3')
-    store.snapshot_to(snapshot)
+    snapshot, text_path = _reserve_paths(folder, stamp)
+    try:
+        store.snapshot_to(snapshot)
+    except (OSError, sqlite3.Error):
+        Path(snapshot).unlink(missing_ok=True)
+        raise
 
-    counts = store.count_all_memory()
-    data = store.dump_memory(limit=limit)
+    # 只读已完成的单文件备份。导出期间运行库仍可写入，不能再从运行库取统计或正文。
+    uri = Path(snapshot).resolve().as_uri() + '?mode=ro&immutable=1'
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        counts = store.count_all_memory(conn=conn)
+        data = store.dump_memory(limit=limit, conn=conn)
 
     entries = len(getattr(worldbook, 'entries', []) or []) if worldbook is not None else 0
     switches = '记忆: %s | 自动提炼: %s | 世界书: %s | 表情包: %s | 图片理解: %s' % (
@@ -244,17 +262,16 @@ def export_memory(store, config: dict, worldbook=None, channel: str = '',
     if worldbook is not None:
         switches += '\n世界书条目: %d' % entries
 
-    text_path = _unique_path(folder, '记忆导出-%s' % stamp, '.txt')
     body = _render(data, counts, {
+        'limit': int(limit),
         'exported_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         'version': PLUGIN_VERSION,
         'state_dir': str(get_state_dir()),
-        'released_dir': str(get_data_dir()),
         'db_path': str(getattr(store, 'path', '?')),
         'snapshot': snapshot,
         'switches': switches,
     })
-    with open(text_path, 'w', encoding='utf-8') as handle:
+    with open(text_path, 'x', encoding='utf-8') as handle:
         handle.write(body)
 
     summary = ('已导出记忆：\n'

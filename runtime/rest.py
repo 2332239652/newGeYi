@@ -22,11 +22,23 @@ from __future__ import annotations
 import json
 import logging
 import time
+from dataclasses import replace
+
+from ..context.private_role_prompt import omit_auto_rest
 
 logger = logging.getLogger('newGeYi.rest')
 
 _KEY_PREFIX = 'rest:'
 FOREVER = -1.0          # remaining() 的哨兵值：无限期静默
+
+
+def render_auto_rest_reply(runtime, text, msg):
+    """保留内容审计，只对好感 5 级私聊忽略模型请求的静默。"""
+    rendered = runtime.renderer.render(text, msg)
+    if rendered is None or not rendered.rest_reason or not omit_auto_rest(runtime.relationship, msg):
+        return rendered
+    # 没有台词时沿用渲染空回复的既有重试，不发送控制标记或空消息。
+    return replace(rendered, rest_reason='') if (rendered.text or '').strip() else None
 
 
 class RestGuard:

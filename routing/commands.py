@@ -10,7 +10,7 @@ import threading
 import time
 
 from .. import config as plugin_config
-from ..context import aliases
+from ..context import aliases, scene
 from ..memory import immersion as immersion_mod
 from ..memory import story_recap
 from ..memory.exporter import export_memory
@@ -39,6 +39,7 @@ from .command_table import COMMANDS
 from .commands_cards import CardCommands
 from .commands_extra import ExtraCommands
 from .commands_memory import MemoryCommands
+from .commands_play import PlayCommands, Sketches
 from .commands_status import (  # noqa: F401  （常量与小函数从这里重新导出，旧的导入路径继续可用）
     KIND_LABELS,
     SCOPE_LABELS,
@@ -79,13 +80,14 @@ AI_FILTER_DESC = {
 }
 
 
-class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands):
+class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands, PlayCommands):
     FORGET_CONFIRM_WINDOW = 60.0
     _mask = staticmethod(_mask_key)
     registry = REGISTRY
 
     def __init__(self, runtime):
         self.r = runtime
+        self.sketches = Sketches()
         self._pending_forget: dict[str, float] = {}
 
     # ------------- 公共 -------------
@@ -594,7 +596,6 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands)
         uid = str(msg.sender_id or '').strip()
         if not uid:
             return '未获取到你的账号信息。'
-        # 约定多取一些（60）：待确认的提议要折叠、过期的要单独归类，得先看全才能分组
         rows = self._episode_memory().list_for_user(
             session_key, uid, space_id=space_id, kind=kind, limit=10 if kind == 'event' else 60)
         items = rows['events' if kind == 'event' else 'commitments']
@@ -608,6 +609,7 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands)
         def show(row, with_state=True):
             content = self._episode_display(row.get('summary' if kind == 'event' else 'content', ''))
             state = '（%s）' % states.get(row.get('status'), '待确认') if kind != 'event' and with_state else ''
+            state = '（旧阶段）' if kind == 'event' and row.get('superseded_by') else state
             return '%s%s：%s' % (row['id'], state, self._plain_command_text(content[:240]))
 
         if kind == 'event':
@@ -1130,7 +1132,7 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands)
 
     def _cmd_reset_context(self, msg: IncomingMessage) -> str:
         key = msg.session.as_text()
-        self.r.store.clear_turns(key)
+        scene.clear_context(self.r.store, key)
         live = getattr(self.r, 'live_context', None)
         if live is not None and hasattr(live, 'clear_session'):
             live.clear_session(key)
@@ -1492,7 +1494,7 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands)
     def try_handle(self, msg: IncomingMessage) -> bool:
         """命令入口：任何异常都不能把用户的消息吞掉（既不回复也不报错）。"""
         try:
-            return self._dispatch(msg)
+            return self._dispatch(msg) or self._handle_image_followup(msg) or self.sketches.attempt(self, msg)
         except plugin_config.ConfigWriteBlocked as exc:
             logger.warning('配置写盘被拒绝：%s', exc)
             self.r.reply(msg, '⚠ 没有写盘：%s' % exc)
@@ -1503,12 +1505,8 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands)
 
     def _dispatch(self, msg: IncomingMessage) -> bool:
         text = msg.text.strip()
-        if not text:
-            return False
-        if self._video_wander_intercept(text):
-            return True
         # 其余全部交给登记表：匹配、权限、适用范围都在 routing/command_table*.py 里声明
-        return REGISTRY.dispatch(self, msg, text)
+        return bool(text) and (self._video_wander_intercept(text) or REGISTRY.dispatch(self, msg, text))
 
     def _video_wander_intercept(self, text: str) -> bool:
         """B站漫游专属指令互斥拦截：交由附属插件处理，本体直接让出不回复。"""

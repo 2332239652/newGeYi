@@ -34,7 +34,7 @@ from ..models import ModelRequest
 # 于是 sum(各块) 恒等于 system 字符数——测试据此核对没有漏算。
 _ROLE = 'role'
 _EMOTE = 'emote'
-_EMOTE_MARK = '【可用立绘'
+_EMOTE_MARK = ('【可用表情包', '【可用立绘')
 _KIND_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ('worldbook', ('【人物档案', '【世界书资料')),
     ('memory', ('【群友印象卡片', '【对方的印象卡片', '【该群友在私聊中给你的印象',

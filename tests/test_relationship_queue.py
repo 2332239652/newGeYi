@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 os.environ.setdefault('GEYI_DATA_DIR', tempfile.mkdtemp(prefix='geyi_relation_import_'))
 from newGeYi.models import IncomingMessage, SessionKey
 from newGeYi.relationship.service import RelationshipService
+from newGeYi.relationship.stages import build_relation_block
 from newGeYi.storage.database import SQLiteStore
 from newGeYi.tests.test_voice_queue import HeldExecutor
 
@@ -57,6 +58,67 @@ class RelationshipQueueTest(unittest.TestCase):
         self.store.add_turn(key, 'assistant', '未来一答')
         self.pool.run()
         self.assertEqual(seen, [['对方：前一条真实消息', '歌伊：前一答']])
+    def test_stage_five_omits_extra_stage_restrictions_in_both_modes(self):
+        for immersion in (False, True):
+            with self.subTest(immersion=immersion):
+                block = build_relation_block(5, immersion=immersion)
+                self.assertNotIn('内容底线：', block)
+                self.assertIn('现在不要：', build_relation_block(4, immersion=immersion))
+                self.assertNotIn('现在不要：', block)
+
+    def _set_high_affection(self, affection):
+        rel = self.service.load('10001')
+        rel.stage = 5
+        rel.affection = affection
+        self.service.save(rel)
+
+    def test_max_affection_skips_enqueue_but_records_delivered_topic(self):
+        self._set_high_affection(300)
+        rel = self.service.load('10001')
+        rel.flags.update(topic_id='test-topic', topic_text='苹果派在木窗旁')
+        self.service.save(rel)
+        self.service.after_reply(self.msg, '苹果派在木窗旁', history=(), now=100)
+        self.assertEqual(self.pool.jobs, [])
+        updated = self.service.load('10001')
+        self.assertEqual((updated.stage, updated.affection), (5, 300))
+        self.assertTrue(updated.flags['topic_spoken'])
+        self.assertEqual(updated.flags['told_topics'], ['test-topic'])
+        self.assertEqual(self.service.recent_log('10001'), [])
+
+    def test_stage_five_below_max_is_still_reviewed_and_can_be_adjusted(self):
+        self._set_high_affection(300)
+        self.service.force_stage('10001', 5)
+        self.assertEqual(self.service.load('10001').affection, 280)
+        self.service.after_reply(self.msg, '谢谢你', history=(), now=100)
+        self.assertEqual(len(self.pool.jobs), 1)
+        self.service._judge = lambda *_: VERDICT
+        self.pool.run()
+        self.assertEqual(self.service.recent_log('10001', 1)[0]['tag'], 'care')
+
+    def test_queued_review_skips_model_if_affection_is_now_maxed(self):
+        self._set_high_affection(299)
+        self.service.after_reply(self.msg, '谢谢你', history=(), now=100)
+        self.assertEqual(len(self.pool.jobs), 1)
+        self._set_high_affection(300)
+        self.service._judge = lambda *_: self.fail('capped review reached model')
+        self.pool.run()
+        self.assertEqual(self.service.recent_log('10001'), [])
+        self.assertEqual(self.service.load('10001').affection, 300)
+
+    def test_inflight_judgment_cannot_lower_max_affection(self):
+        self._set_high_affection(299)
+
+        def judge(*_):
+            self._set_high_affection(300)
+            return dict(VERDICT, delta=-2, tag='rude')
+
+        result = self.service.process_interaction(
+            '10001', '测试', self.session.as_text(), self.msg.text, '谢谢你',
+            history=(), now=100, judge=judge,
+        )
+        self.assertEqual(result, {'discarded': True, 'reason': 'affection_cap'})
+        self.assertEqual(self.service.load('10001').affection, 300)
+
     def _blocking_run(self, judge):
         try:
             return self.service.process_interaction('10001', '测试', self.session.as_text(),

@@ -19,6 +19,8 @@ import os
 import tempfile
 import types
 import unittest
+from dataclasses import replace
+from unittest.mock import patch
 
 _SCRATCH = tempfile.mkdtemp(prefix='geyi_guards_tests_')
 os.environ.setdefault('GEYI_DATA_DIR', _SCRATCH)
@@ -43,7 +45,7 @@ def make_msg(session, text='你好呀', seq=1):
 
     event = types.SimpleNamespace(send=send)
     msg = IncomingMessage(
-        session=session, message_id=str(seq), sender_id='1364901114', sender_name='歌靡',
+        session=session, message_id=str(seq), sender_id='1364901114', sender_name='示例昵称',
         text=text, raw_text=text, is_group=session.session_type == 'group',
         mentioned_bot=True, event=event, proc=None, arrival_seq=seq, sender_is_bot=False,
     )
@@ -54,7 +56,12 @@ class _RuntimeCase(unittest.TestCase):
     def setUp(self):
         from newGeYi.runtime.app import Runtime
 
-        self.rt = Runtime()
+        # 隔离跨会话共享的账号发送额度，仍使用真实账本。
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        with patch.dict(os.environ, GEYI_DATA_DIR=directory.name):
+            self.rt = Runtime()
+        self.addCleanup(self.rt.store.close)
         self.rt.prompt_builder.set_role_prompt('你是歌伊，一个测试用人设。')
         # ⚠️ 每个用例换一个会话号：整个模块共用一个临时数据目录，
         # 复用同一个 session_key 会让上一个用例的 turns 混进来（踩过两次）。
@@ -96,6 +103,76 @@ class MentionTest(unittest.TestCase):
 
 
 class RestGuardTest(_RuntimeCase):
+    def _model_rest_case(self, stage, group, replies):
+        session = self.group if group else self.private
+        msg, sent = make_msg(session, '你好')
+        msg = replace(msg, sender_id='1000000042', sender_name='测试用户')
+        self.rt.relationship.force_stage(msg.sender_id, stage)
+        self.addCleanup(self.rt.relationship.reset, msg.sender_id)
+        notices, outputs = [], iter(replies)
+        self.rt._notify_owner = lambda note: not notices.append(note)
+
+        def chat(*_a, **_kw):
+            self.calls.append('chat')
+            return ModelResult(ok=True, text=next(outputs, ''), model='fixture')
+
+        self.rt.gateway.chat = chat
+        self.rt.process_job(msg, 'passive')
+        return msg, sent, notices
+
+    def test_stage_five_private_skips_automatic_rest_but_keeps_reply(self):
+        msg, sent, notices = self._model_rest_case(5, False, ['还在呢。[REST:测试]'])
+        self.assertFalse(self.rt.is_resting(msg.session.as_text()))
+        self.assertFalse(notices)
+        self.assertEqual(1, len(sent))
+        self.assertIn('还在呢', str(sent))
+        self.assertNotIn('[REST', str(sent))
+
+    def test_stage_five_marker_only_uses_existing_empty_reply_retry(self):
+        msg, sent, notices = self._model_rest_case(5, False, ['[REST:测试]', '还是聊点别的吧。'])
+        self.assertFalse(self.rt.is_resting(msg.session.as_text()))
+        self.assertFalse(notices)
+        self.assertEqual(2, len(self.calls))
+        self.assertIn('还是聊点别的吧', str(sent))
+
+    def test_stage_four_private_keeps_automatic_rest(self):
+        msg, sent, notices = self._model_rest_case(4, False, ['[REST:测试]'])
+        self.assertTrue(self.rt.rest.is_forever(msg.session.as_text()))
+        self.assertEqual(1, len(notices))
+        self.assertFalse(sent)
+
+    def test_stage_five_group_keeps_automatic_rest(self):
+        msg, sent, notices = self._model_rest_case(5, True, ['[REST:测试]'])
+        self.assertGreater(self.rt.rest.remaining(msg.session.as_text()), 0)
+        self.assertEqual(1, len(notices))
+        self.assertFalse(sent)
+
+    def test_existing_rest_is_not_removed_for_stage_five(self):
+        self.rt.rest.start(self.private.as_text(), reason='已有静默', forever=True)
+        msg, sent, notices = self._model_rest_case(5, False, ['应该被拦住'])
+        self.assertTrue(self.rt.is_resting(msg.session.as_text()))
+        self.assertFalse(notices)
+        self.assertFalse(sent)
+        self.assertFalse(self.calls)
+
+    def test_auto_rest_prompt_is_absent_only_for_stage_five_private(self):
+        role = ('测试人设\n【自我保护】\n遇到越界可以直接退场。[REST:示例]\n\n'
+                '【输出约束】\n只允许 [EMOTE:名称]、[VOICE:情绪|日文台词]、[REST:原因] 这三种方括号标记。')
+        self.rt.prompt_builder.set_role_prompt(role)
+        for stage, group in ((5, False), (4, False), (5, True)):
+            with self.subTest(stage=stage, group=group):
+                msg, _ = make_msg(self.group if group else self.private, '你今天还好吗？')
+                msg = replace(msg, sender_id='1000000043', sender_name='测试用户')
+                self.rt.relationship.force_stage(msg.sender_id, stage)
+                self.addCleanup(self.rt.relationship.reset, msg.sender_id)
+                messages = self.rt.prompt_builder.build(msg)
+                prompt = '\n'.join(x['content'] for x in messages if x['role'] == 'system')
+                keep = group or stage != 5
+                self.assertEqual(keep, '【自我保护】' in prompt)
+                self.assertEqual(keep, '[REST:' in prompt)
+                self.assertIn('[VOICE:情绪|日文台词]', prompt)
+                self.assertIn('【输出约束】', prompt)
+
     def test_queued_job_is_dropped_during_rest(self):
         session = self.group.as_text()
         self.rt.rest.start(session, reason='测试静默')

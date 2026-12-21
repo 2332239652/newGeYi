@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>歌伊 · 试玩群</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;color:#192c44;background:#e7f0f1;background-image:radial-gradient(#cfdee4 1px,transparent 1px);background-size:19px 19px;font:16px/1.55 "Microsoft YaHei UI","PingFang SC",sans-serif}
+main{height:min(94vh,950px);height:min(94dvh,950px);margin:3vh auto 0;width:min(700px,96%);display:flex;flex-direction:column;background:#f6f7f8;border-radius:23px;overflow:hidden;box-shadow:0 16px 60px #21364825}
+header{background:#192c44;color:white;padding:18px 23px;display:flex;align-items:center;justify-content:space-between}
+h1{font-size:20px;margin:0;letter-spacing:1px}small{font-size:12px;color:#b4cad9}
+button,select,input{font:inherit;border:0;border-radius:12px;padding:9px 14px;color:inherit}
+button,select{cursor:pointer}button:hover{filter:brightness(.94)}button:active{transform:translateY(1px)}
+select{color:#192c44;background:#95efd7;font-size:15px;font-weight:bold}header label{font-size:13px}
+#log{flex:1;min-height:0;overflow-y:auto;padding:17px 22px;scrollbar-width:thin}
+.line{display:flex;gap:11px;align-items:flex-start;margin:0 0 17px}
+.icon{display:grid;place-items:center;width:39px;height:39px;border-radius:13px;color:#192c44;background:#b3ebdf;font-size:18px;font-weight:700;flex-shrink:0}
+.bot .icon{background:#ffcf54;transform:rotate(-6deg)}
+.author{color:#67758b;font-size:13px;margin:0 0 4px}
+.bubble{border-radius:3px 15px 15px;background:white;padding:11px 15px;box-shadow:0 2px 5px #23406009;word-break:break-word;white-space:pre-wrap}
+.entry{max-width:84%}
+.me{flex-direction:row-reverse}.me .bubble{background:#cef7ed;border-radius:15px 3px 15px 15px}
+.me .author,.me .react{text-align:right}
+img{display:block;width:auto;max-width:100%;height:auto;max-height:min(43vh,380px);border-radius:14px;cursor:zoom-in}
+dialog{border:0;border-radius:18px;padding:0;background:transparent}dialog::backdrop{background:#15243fc4}
+dialog img{max-width:93vw;max-height:88vh;cursor:zoom-out}
+.react button{font-size:13px;color:#366c7e;background:none;padding:4px 0}
+footer{background:white;padding:12px 18px;border-top:1px solid #e7ebef}
+nav{display:flex;flex-wrap:wrap;gap:7px;padding:0 0 12px}
+nav button{padding:7px 12px;font-size:14px;background:#eaf1f4;border-radius:20px}
+nav button:first-child{background:#ffe599}nav button:last-child{background:#c6f4e6}
+form{display:flex;gap:8px}input{min-width:0;flex:1;background:#f1f4f6;border:1px solid #dae1e8}
+form button{background:#192c44;color:white;font-weight:bold;padding-inline:22px}
+.note{text-align:center;color:#65778b;font-size:12px;margin:0 0 13px}
+@media(max-width:600px){main{width:100%;height:100dvh;margin:0;border-radius:0}header{padding:12px 15px}#log{padding:14px}footer{padding:12px}nav{gap:5px}nav button{font-size:13px;padding:6px 9px}}
+</style>
+<main>
+<header><div><h1>歌伊 · 试玩群</h1><small>仅本机模拟　不会发送到 QQ</small></div>
+<label>我扮演　<select id="who"><option>阿青</option><option>小满</option><option>薯条</option></select></label></header>
+<section id="log" role="log"><div class="note">仅开放猜画和帮选，普通聊天不会自动回复。点图片可放大。</div></section>
+<footer>
+<nav><button>猜画</button><button>提示</button><button>揭晓</button><button>再来一题</button><button data-say="帮我选 火锅 烤肉 寿司">弹珠帮选</button></nav>
+<form><input placeholder="直接猜，或发「帮我选 奶茶 咖啡」" maxlength="150" autocomplete="off" aria-label="群消息"><button>发送</button></form>
+</footer>
+</main>
+<dialog aria-label="点击关闭大图"><img alt="放大的歌伊回复"></dialog>
+<script>
+const log=document.querySelector('#log'),who=document.querySelector('select'),input=document.querySelector('input'),view=document.querySelector('dialog')
+function add(parent,tag,cls,text){const el=document.createElement(tag);el.className=cls;el.textContent=text||'';parent.append(el);return el}
+function bottom(){log.scrollTop=log.scrollHeight}
+function item(name,text,picture='',id=0,quote=''){
+ const bot=name==='歌伊',row=add(log,'div','line '+(bot?'bot':name===who.value?'me':''))
+ const face=add(row,'span','icon',name.at(-1))
+ if(name==='小满') face.style.background='#ffdac8'
+ if(name==='薯条') face.style.background='#dcd6ff'
+ const box=add(row,'div','entry')
+ add(box,'div','author',name+(quote?'　↪ '+quote.slice(0,25):''))
+ if(picture){
+  const img=add(box,'img','');img.alt='歌伊的图片回复';img.onload=bottom;img.src=picture
+  img.onclick=()=>{view.firstChild.src=picture;view.showModal()}
+ }else add(box,'div','bubble',text)
+ if(id && /还是|或者|[、,，/|]/.test(text)){
+  const action=add(add(box,'div','react'),'button','','↩ 回复「帮我选」')
+  action.onclick=()=>send('帮我选',who.selectedIndex,id,text)
+ }
+ bottom()
+}
+let busy=false
+async function send(text,idx=who.selectedIndex,reply=0,quote=''){
+ if(busy||!text.trim())return
+ busy=true
+ try{
+  const res=await fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text,who:idx,reply})})
+  const data=await res.json()
+  if(data.error){add(log,'div','note',data.error);return}
+  item(who.options[idx].text,text,'',data.id,quote)
+  if(data.text||data.picture)item('歌伊',data.text,data.picture)
+  else if(['再来一题','提示','揭晓'].includes(text)) add(log,'div','note','先发「猜画」开一题吧。')
+  if(text===input.value)input.value=''
+ }catch{add(log,'div','note','本地试玩已断开，请重新双击「试玩.cmd」。')}
+ finally{busy=false;bottom()}
+}
+view.onclick=()=>view.close()
+document.querySelector('form').onsubmit=e=>{e.preventDefault();send(input.value)}
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>send(b.dataset.say||b.textContent))
+item('歌伊','点「猜画」看我一笔一笔画。直接发答案就行！\n也可以帮小满选晚饭，点她消息下面的回复。')
+send('今晚吃火锅还是烤肉？',1)
+</script>
+</html>

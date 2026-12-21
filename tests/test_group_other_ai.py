@@ -503,6 +503,7 @@ class LowModeEntryTest(unittest.TestCase):
     def setUp(self):
         from newGeYi.runtime.app import Runtime
         self.rt = Runtime()
+        self.event_seq = 0
         self.seen = []
         self.rt.group_profile.refresh_async = lambda *a, **k: None
         self.rt.commands.try_handle = lambda msg: self.seen.append('command') or False
@@ -516,9 +517,10 @@ class LowModeEntryTest(unittest.TestCase):
         self.assertEqual(group_other_ai.add_entry(self.rt.store, self.key, '123456789', '小星'), 'added')
 
     def event(self, text, *, uid='123456789', group=None):
+        self.event_seq += 1
         group = group or self.test_group
         data = types.SimpleNamespace(
-            message=text, group_id=group, host_id='-', user_id=uid, message_id='m1',
+            message=text, group_id=group, host_id='-', user_id=uid, message_id=f'm{self.event_seq}',
             sender={'name': '小星', 'role': 'member'}, _geyi_handled=False,
         )
         return types.SimpleNamespace(

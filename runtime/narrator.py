@@ -290,13 +290,6 @@ class NarratorService:
         limit = self.limit()
         if limit > 0 and not is_master and ledger_mod.quota_used(store, uid) >= limit:
             return self._say(msg, f'今天的旁白次数用完了（每天 {limit} 次），明天再来～')
-        try:
-            budget = int(self.cfg.get('daily_call_budget', 999999) or 999999)
-            if store.today_stats().get('calls', 0) >= budget:
-                return self._say(msg, '今天的模型额度用完了，旁白先休息一下。')
-        except Exception:  # noqa: BLE001 - 读不到预算就不拦
-            pass
-
         base = ledger_mod.get_ledger(store, session, space) or ledger_mod.blank_ledger()
         direction = str(msg.text or '').strip()
         auto = mode == 'auto'

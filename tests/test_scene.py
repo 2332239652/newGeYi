@@ -161,6 +161,14 @@ class StoreTest(unittest.TestCase):
         self.assertIsNone(scene.get_brief(self.store, SESSION))
         self.assertEqual(scene.to_prompt(self.store, SESSION, {}), '', '坏数据不能注入')
 
+    def test_bad_or_future_timestamp_never_enters_prompt(self):
+        now = 1_800_000_000
+        for stamp in ('broken', 'nan', 'inf', now + 1, [now]):
+            with self.subTest(stamp=stamp):
+                self.store.set_setting(scene.SCENE_PREFIX + SESSION,
+                                       json.dumps({'text': '不应注入', 'updated_at': stamp}))
+                self.assertEqual(scene.to_prompt(self.store, SESSION, {'scene_ttl_seconds': 0}, now=now), '')
+
     def test_save_and_prompt(self):
         scene.save_brief(self.store, SESSION, '场景：面包坊', covered_to=42, now=time.time())
         brief = scene.get_brief(self.store, SESSION)

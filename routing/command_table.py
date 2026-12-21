@@ -50,7 +50,7 @@ def C(cid: str, names: str, handler: str, **kw) -> Command:
     return Command(id=cid, names=tuple(names.split('|')), handler=handler, **kw)
 
 
-IMAGE_STYLE_HELP = '1 高饱和、2 图鉴 09、3 社区 A。省略编号时用默认画风。'
+IMAGE_STYLE_HELP = '1 高饱和、2 图鉴 09、3 社区 A、4 ask1、5 anmi1、6 强光影、7 动画画风。省略编号时用默认画风。'
 
 
 STORY_GATE = {'group_who': GROUP_ADMIN, 'deny_text': GROUP_STORY_SWITCH_DENY}
@@ -86,6 +86,25 @@ MAIN: tuple[Command, ...] = (
     C('memory.remember', '记住', '_cmd_remember', args=FREE, legacy=True,
       summary='【已废除】显式「记住」会带来提示词注入风险，现在正常聊天我会自己记住；发它只会得到一句说明'),
 
+    C('play.menu.sketch', '猜画菜单|你画我猜菜单|我画你猜菜单|歌伊猜画菜单|猜画帮助', '_card_play_menu', bind=('play.sketch',), card=True,
+      section='一起玩', menu='main', summary='两分钟抢答，谁先猜中就把谁的名字写在揭晓图上',
+      detail='直接发答案就能参与。「单车」和「自行车」都算对，也能猜表情。\n动图不方便看？发「猜画 文字」开一题文字谜语。'),
+    C('play.sketch', '猜画|我画你猜|你画我猜|歌伊猜画|歌伊画我猜', '_cmd_sketch', bind=('start',), card=True,
+      section='一起玩', menu='main', summary='发起一题，看笔迹猜东西。右上角是答案的字数。',
+      detail='发「猜画」，看笔迹动起来。两分钟内直接发答案，谁都能猜。发「提示」换个画法，发「揭晓」看三张对照图，结束后可发「再来一题」。\n笔迹改编自 Google Quick, Draw! 数据集（CC BY 4.0）。'),
+    C('play.sketch.hint', '猜画提示|提示|换个画法|再画一遍', '_cmd_sketch', bind=('hint',), card=True,
+      usage='提示 / 猜画提示', summary='同一题换个画法，再给一句线索。每题能换两次。'),
+    C('play.sketch.show', '猜画揭晓|揭晓|猜画答案|公布答案', '_cmd_sketch', bind=('show',), card=True,
+      usage='揭晓 / 猜画揭晓', summary='结束本题，看看同一个东西的三种画法。'),
+    C('play.sketch.next', '再来一题', '_cmd_sketch', bind=('next',), card=True,
+      summary='猜中或揭晓后接着玩。超时了就重新发「猜画」。'),
+    C('play.menu.pick', '帮我选菜单|弹珠菜单|弹珠帮选菜单|弹珠帮我选菜单|歌伊帮我选菜单|帮我选帮助', '_card_play_menu', bind=('play.pick',), card=True,
+      section='一起玩', menu='main', summary='每个选项一颗球，先冲线的赢',
+      detail='给我 2 到 5 个不同选项，每项最多 8 个字。\n用空格、顿号或「还是」分开。每次发起都会重跑。\n只想看结果？发「帮我选 火锅 烤肉 文字」。'),
+    C('play.pick', '帮我选|歌伊帮我选|弹珠帮选', '_cmd_pick', args=OPTIONAL, card=True, accepts_reply=True,
+      section='一起玩', menu='main', usage='帮我选 火锅 烤肉 寿司', summary='直接列出选项，看颜色和号码，动图最后公布结果。',
+      detail='群友问「今晚吃火锅还是烤肉？」时，长按这条消息点回复，发「帮我选」就行。'),
+
     C('episode.events', '共同经历', '_card_episodes', card=True, bind=('event',), section='共同记忆', menu='main',
       summary='看我们一起做过的事'),
     C('episode.commitments', '我的约定', '_card_episodes', card=True, bind=('commitment',), section='共同记忆', menu='main',
@@ -120,13 +139,26 @@ MAIN: tuple[Command, ...] = (
     C('story_mode.off', '剧情模式关|关闭剧情模式|退出剧情模式|探索模式关|关闭探索模式|故事模式关', '_cmd_story_mode_toggle',
       bind=(False,), **STORY_GATE),
 
+    C('chat.personal_model', '歌伊模型', '_cmd_personal_model', args=OPTIONAL, seps=' :,',
+      section='对话', menu='main', usage='歌伊模型 [编号/默认]',
+      summary='有效赞助者可查看或设置个人聊天模型。',
+      detail='只影响歌伊回复你的消息；不用时发「歌伊模型 默认」。'),
     C('image.selfie', '歌伊自拍|歌伊拍照|歌伊来张自拍|歌伊发张自拍|歌伊自拍照', '_cmd_image_draw', args=ID,
       bind=(True,), seps=' :,', section='生图', menu='main', usage='歌伊自拍 [画风编号]',
       summary='拍一张自拍。' + IMAGE_STYLE_HELP, detail='例如「歌伊自拍 1」。' + IMAGE_STYLE_HELP),
     C('image.draw', '歌伊画图|歌伊画|歌伊生图|歌伊来张图|歌伊发张图|歌伊拍张照', '_cmd_image_draw', args=OPTIONAL,
       bind=(False,), seps=' :,', section='生图', menu='main', usage='歌伊画图 [画风编号] <想看的画面>',
       summary='按你描述的画面画一张图。' + IMAGE_STYLE_HELP,
-      detail='例如「歌伊画图 2 在窗边喝茶」。' + IMAGE_STYLE_HELP),
+      detail='例如「歌伊画图 画风2 在窗边喝茶」，也兼容「歌伊画图 2 在窗边喝茶」。' + IMAGE_STYLE_HELP),
+    C('image.outfit', '歌伊换装', '_cmd_image_outfit', args=OPTIONAL, seps=' :,', accepts_image=True,
+      section='生图', menu='main', usage='歌伊换装 [想看的画面]', summary='发送服装图给歌伊换装',
+      detail='发「歌伊换装 在湖边散步」，等提示后在当前会话发送一张衣服图，也可把指令和衣服图一起发。文字只写想看的画面。'),
+    C('image.style', '歌伊画风', '_cmd_image_style', args=ID, bind=('choose',), section='生图', menu='main',
+      usage='歌伊画风 [画风编号]', summary='查看或设置自己的默认生图画风。',
+      detail='例如「歌伊画风 2」设默认；不带编号查看。单次指定的画风优先。' + IMAGE_STYLE_HELP),
+    C('image.style.status', '歌伊画风状态', '_cmd_image_style', bind=('choose',)),
+    C('image.style.reset', '歌伊画风重置', '_cmd_image_style', bind=('reset',), section='生图', menu='main',
+      summary='恢复全局默认生图画风'),
     C('image.quota', '歌伊画图额度|歌伊生图额度|生图额度|画图额度（歌伊）', '_cmd_image_quota',
       section='生图', menu='main', summary='看这周还能让我画几张'),
     C('trigger.list', '查看触发词', '_cmd_trigger_list', section='维护', menu='admin',

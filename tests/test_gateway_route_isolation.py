@@ -27,6 +27,41 @@ def provider(name, kinds, priority):
 
 
 class RouteIsolationTest(unittest.TestCase):
+    def test_personal_pick_order_expiry_fallback_and_safety(self):
+        gw = RoutingLLMGateway(FakeStore(), {
+            'providers': [provider('p1', ['chat'], 1), provider('p2', ['chat'], 2),
+                          provider('removed', ['chat', 'scene'], 3)],
+            'foreground_provider_allowlist': ['p2', 'p1'],
+        })
+        self.assertEqual(['p1', 'p2'], gw.foreground.provider_names())
+        self.assertEqual(['removed'], gw.background.provider_names())
+        calls = []
+        failures = {}
+        def attempt(p, _state, _req, _kind, _session, **kwargs):
+            calls.append(p.name)
+            err = failures.get(p.name, '')
+            return ModelResult(ok=not err, error_code=err, text='ok' if not err else '')
+
+        gw.foreground._call_provider = gw.background._call_provider = attempt
+        req = ModelRequest([], '', preferred_provider='p2')
+        self.assertTrue(gw.chat(req, kind='passive').ok)
+        self.assertEqual(['p2'], calls)
+        self.assertEqual('p1', gw.foreground._current_name)
+        calls.clear()
+        self.assertTrue(gw.chat(ModelRequest([], '')).ok)
+        self.assertEqual(['p1'], calls)
+        calls.clear()
+        failures['p2'] = 'http_503'
+        self.assertTrue(gw.chat(req, kind='passive').ok)
+        self.assertEqual(['p2', 'p1'], calls)
+        calls.clear()
+        failures['p2'] = 'upstream_safety_block'
+        self.assertFalse(gw.chat(req, kind='passive').ok)
+        self.assertEqual(['p2'], calls)
+        calls.clear()
+        self.assertTrue(gw.chat(req, kind='scene').ok)
+        self.assertEqual(['removed'], calls)
+
     def test_narrator_rides_the_foreground_lane_never_the_background_group(self):
         """旁白用前台模型组（骰主定）：不能被「未配置调用类型」拦下，也不能落到后台组。"""
         gw = RoutingLLMGateway(FakeStore(), {'providers': [
@@ -43,9 +78,10 @@ class RouteIsolationTest(unittest.TestCase):
         self.assertTrue(result.ok, result.error_message)
         self.assertEqual(['front'], attempted)
 
-    def test_image_prompt_uses_configured_background_order_with_legacy_channel_kinds(self):
+    def test_image_prompt_follows_current_frontend_with_passive_only_backup(self):
         gw = RoutingLLMGateway(FakeStore(), {
-            'providers': [provider('front', ['chat', 'image_prompt'], 1),
+            'providers': [provider('front', ['chat', 'passive', 'image_prompt'], 1),
+                          provider('backup', ['passive'], 4),
                           provider('memory', ['memory_curate'], 2),
                           provider('scenes', ['scene'], 3)],
             'background_provider_order': ['scenes', 'memory'],
@@ -54,7 +90,7 @@ class RouteIsolationTest(unittest.TestCase):
 
         def attempt(provider_obj, _state, _req, kind, _session, **_kwargs):
             attempted.append((provider_obj.name, kind))
-            if provider_obj.name == 'scenes':
+            if provider_obj.name == 'front':
                 return ModelResult(ok=False, error_code='http_500')
             return ModelResult(ok=True, text='ok', model=provider_obj.model)
 
@@ -62,8 +98,8 @@ class RouteIsolationTest(unittest.TestCase):
         gw.background._call_provider = attempt
         result = gw.chat(ModelRequest(messages=[], model='ignored'), kind='image_prompt')
         self.assertTrue(result.ok, result.error_message)
-        self.assertEqual([('scenes', 'image_prompt'), ('memory', 'image_prompt')], attempted)
-        self.assertEqual(['front'], gw.foreground.provider_names())
+        self.assertEqual([('front', 'image_prompt'), ('backup', 'image_prompt')], attempted)
+        self.assertIn('backup', gw.foreground.provider_names())
 
     def test_explicit_background_order_overrides_legacy_pins_and_current(self):
         cfg = {

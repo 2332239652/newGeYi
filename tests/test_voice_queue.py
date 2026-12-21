@@ -4,6 +4,7 @@ import threading
 import unittest
 from concurrent.futures import Future, ThreadPoolExecutor
 from unittest.mock import Mock, patch
+from newGeYi.voice.client import VoiceClient
 from newGeYi.voice.manager import VoiceManager
 from newGeYi.voice.presets import normalize_emotion
 
@@ -144,6 +145,30 @@ class VoiceQueueTest(unittest.TestCase):
         self.manager.send_voice_message.assert_not_called()
         self.success.assert_not_called()
         self.assertFalse(self.manager._pending)
+    def test_success_records_only_text_actually_submitted_for_speech(self):
+        self.manager.client = VoiceClient(gateway_url='https://voice.invalid')
+        response = Mock(status_code=200)
+        response.json.return_value = {'code': 0, 'base64': 'YQ=='}
+        original = '（笑）今日はとても天気がいいね。' + 'あ' * 40
+        with patch('newGeYi.voice.client.requests.post', return_value=response) as post:
+            self.assertTrue(self.manager.dispatch_voice(
+                None, 'private', '1000000001', 'one', 'happy', original, True, on_success=self.success))
+            self.pool.run()
+        spoken = post.call_args.kwargs['json']['text']
+        self.assertNotEqual(spoken, original)
+        self.success.assert_called_once_with('one', normalize_emotion('happy'), spoken)
+
+    def test_invalid_audio_never_reaches_delivery_or_history(self):
+        self.manager.client = VoiceClient(gateway_url='https://voice.invalid')
+        response = Mock(status_code=200)
+        response.json.return_value = {'code': 0, 'base64': '%%%bad%%%'}
+        with patch('newGeYi.voice.client.requests.post', return_value=response):
+            self.assertTrue(self.dispatch(active=True))
+            self.pool.run()
+        self.manager.send_voice_message.assert_not_called()
+        self.success.assert_not_called()
+        self.assertFalse(self.manager._pending)
+
     def test_http_explicit_error_overrides_ok_and_response_closes(self):
         responses = [({'retcode': 0, 'status': 'ok'}, True),
                      ({'retcode': 100, 'status': 'ok'}, False),

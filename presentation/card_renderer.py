@@ -418,13 +418,15 @@ def _render_page(ctx: _Ctx, card: Card, sections: list[Section], page: int, page
 
 
 def render(card: Card, more_hint: str = '') -> list[bytes]:
-    """把卡片画成 1~MAX_PAGES 张 PNG。画不了抛 `CardUnavailable`。
+    """把卡片画成 1~MAX_PAGES 张 PNG，或一张互动图。画不了抛 `CardUnavailable`。
 
     内容超过 MAX_PAGES 页时只出前 MAX_PAGES 页，并在最后一页脚注提示用户要文字版（`more_hint` 由调用方提供）。
     """
     if not available():
         raise CardUnavailable('字体不可用')
     with _lock:                                         # Pillow 的字体对象不保证线程安全；渲染本身只要几十毫秒
+        if card.picture:
+            return [card.picture()]
         ctx = _Ctx()
         pages = _paginate(ctx, card)
         clipped = len(pages) > MAX_PAGES

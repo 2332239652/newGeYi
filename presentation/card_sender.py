@@ -33,7 +33,8 @@ def _save(pages: list[bytes]) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     paths = []
     for index, data in enumerate(pages, 1):
-        path = out_dir / f'card_{int(time.time())}_{secrets.token_hex(3)}_{index}.png'
+        suffix = 'gif' if data.startswith((b'GIF87a', b'GIF89a')) else 'png'
+        path = out_dir / f'card_{int(time.time())}_{secrets.token_hex(3)}_{index}.{suffix}'
         path.write_bytes(data)
         paths.append(path)
     _cleanup(out_dir)
@@ -43,7 +44,9 @@ def _save(pages: list[bytes]) -> list[Path]:
 def _cleanup(out_dir: Path) -> None:
     cutoff = time.time() - KEEP_SECONDS
     files = []
-    for path in out_dir.glob('card_*.png'):
+    for path in out_dir.glob('card_*.*'):
+        if path.suffix not in ('.png', '.gif'):
+            continue
         try:
             mtime = path.stat().st_mtime
         except OSError:
@@ -67,9 +70,15 @@ def _cleanup(out_dir: Path) -> None:
 def send_card(runtime, msg, card: Card, *, plain: bool = False, name: str = '') -> bool:
     """发送卡片，返回是否以图片形式发出。"""
     global _warned_unavailable
-    if plain or not runtime.config.get('card_image_enabled', True):
-        runtime.reply(msg, card.to_text())
+
+    def fallback():
+        result = runtime.reply(msg, card.to_text())
+        if card.on_delivery:
+            card.on_delivery(getattr(result, 'accepted', result is not False))
         return False
+
+    if plain or not runtime.config.get('card_image_enabled', True):
+        return fallback()
     hint = '（内容较多，只显示前几页，发「%s 文字」看完整文字版）' % name if name else ''
     try:
         paths = _save(card_renderer.render(card, more_hint=hint))
@@ -77,17 +86,17 @@ def send_card(runtime, msg, card: Card, *, plain: bool = False, name: str = '') 
         if not _warned_unavailable:                        # 环境问题只提示一次，别刷日志
             logger.warning('卡片无法渲染成图片，退回文字：%s', exc)
             _warned_unavailable = True
-        runtime.reply(msg, card.to_text())
-        return False
+        return fallback()
     except Exception:  # noqa: BLE001 - 画图出任何问题都不能让指令失灵
         logger.exception('卡片渲染失败，退回文字：%s', card.title)
-        runtime.reply(msg, card.to_text())
-        return False
+        return fallback()
     for index, path in enumerate(paths):
         outcome = runtime.reply(msg, SEND_IMAGE % escape_message_text(f'file:///{path.resolve()}', parameter=True))
-        if not getattr(outcome, 'accepted', True):
+        if not getattr(outcome, 'accepted', outcome is not False):
             logger.warning('卡片图片被适配器拒绝，退回文字：%s | %s', card.title, getattr(outcome, 'error', ''))
             if index == 0:                                  # 第一张就没发出去：整张改发文字；已发出去的页不重复
-                runtime.reply(msg, card.to_text())
-            return index > 0
+                return fallback()
+            break
+    if card.on_delivery:
+        card.on_delivery(True)
     return True

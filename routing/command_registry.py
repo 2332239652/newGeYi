@@ -68,6 +68,8 @@ class Command:
     group_who: str | None = None     # 只在群里额外收紧权限（私聊不限），如共享篇章的切换
     deny_text: str | None = None     # 权限不够时的拒绝文案（默认「这个只有骰主或主人能用哦~」）
     deny_bare: bool = False          # 仅 MASTER + OPTIONAL：非骰主光敲指令名也回拒绝（默认当作在聊天，不拦）
+    accepts_image: bool = False     # 允许图片标记紧贴带参数指令
+    accepts_reply: bool = False     # 只匹配回复者自己输入的指令，引用原文不参与分发
     matcher: object = None           # 自定义匹配函数 text->参数|None（只给历史遗留的复杂写法用，如生图）
     # ---- 以下只用于菜单 / 帮助 / 文档，不影响匹配 ----
     usage: str = ''                  # 菜单里展示的写法，如「删除记忆 <序号>」；空则用主叫法
@@ -196,8 +198,15 @@ class Registry:
                 skip = 0                                  # 跳过指令名后面的分隔符（空格、冒号，逗号等因指令而异）
                 while skip < len(rest_folded) and (rest_folded[skip] in cmd.seps or rest_folded[skip].isspace()):
                     skip += 1
-                yield Hit(cmd, text[end + skip:].strip())  # 归一前后下标一一对应：参数取原文，保留用户写的全角等
-            elif cmd.args == ID and first.isdigit():
+                arg = text[end + skip:].strip()  # 归一前后下标一一对应，保留参数原文
+                suffix = arg.rsplit(None, 1)[-1] if cmd.card and arg else ''
+                if suffix in PLAIN_SUFFIXES:
+                    yield Hit(cmd, arg[:-len(suffix)].rstrip(), plain=True)
+                else:
+                    yield Hit(cmd, arg)
+            elif (cmd.args == ID and first.isdigit()) or (
+                cmd.accepts_image and rest_folded.startswith('【图片】')
+            ):
                 yield Hit(cmd, text[end:].strip())
         for cmd in self._custom:
             arg = cmd.matcher(text)
@@ -212,7 +221,12 @@ class Registry:
     # ---- 分发 ----
     def dispatch(self, router, msg, text: str) -> bool:
         """命中指令就执行并返回 True；不是指令返回 False（调用方继续走聊天流程）。"""
+        quoted = text.startswith('【引用消息】')
+        if quoted:
+            text = reply_body(msg)
         for hit in self._candidates(text):
+            if quoted and not hit.command.accepts_reply:
+                continue
             outcome = self._run(router, msg, hit)
             if outcome is not NOT_HANDLED:
                 return True
@@ -249,3 +263,10 @@ class Registry:
         if result:
             router.r.reply(msg, result)
         return True
+
+
+def reply_body(msg) -> str:
+    """去掉 QQ 回复时自带的引用和紧跟的 @ 段，保留后面的文字。"""
+    raw = getattr(msg, 'raw_text', '') or ''
+    match = re.match(r'\s*\[(?:CQ|OP):reply,[^\]]+\]\s*(?:\[(?:CQ|OP):at,[^\]]+\]\s*)?', raw)
+    return raw[match.end():].strip() if match else ''

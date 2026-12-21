@@ -116,6 +116,8 @@ class SessionScheduler:
                         state.warned_full_at = now
                         logger.warning('会话任务耗时较长，保留现有 drain 等待返回 | %s', key[-24:])
             max_pending = int(self.runtime.config.get('max_pending_per_session', 6))
+            if getattr(msg, 'is_group', False) and getattr(getattr(self.runtime, 'store', None), 'safety', None):
+                max_pending = min(max_pending, 2)
             if len(state.pending) >= max_pending:
                 # 容量拒绝不应让一次 executor 提交失败留下的已接受积压永远休眠。
                 if state.pending and not state.worker_active:
@@ -237,14 +239,9 @@ class SessionScheduler:
                     with self._lock:
                         if state.pending and state.pending[0][0] is msg:
                             state.pending.popleft()
-                    # 私聊消息被取代时补写进 SQLite turns，防止私聊上下文永久丢失
-                    if not getattr(msg, 'is_group', True) and hasattr(self.runtime, 'store'):
-                        try:
-                            self.runtime.store.add_turn(
-                                msg.session.as_text(), 'user', msg.text, msg.sender_id, msg.sender_name
-                            )
-                        except Exception:
-                            pass
+                    # 到达时已入库的消息不能再追加，否则会打乱顺序和篇章归属。
+                    if not msg.is_group and not msg.history_pre_recorded:
+                        self.runtime._remember_user_turn(msg)
                     continue
                 with self._lock:
                     if self._closed or state.generation != generation or not state.pending:

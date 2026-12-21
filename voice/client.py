@@ -170,6 +170,20 @@ def _optimize_wav_audio(wav_bytes: bytes) -> bytes:
         return wav_bytes
 
 
+def _prepare_audio(encoded: str) -> str:
+    """兼容折行的 Base64；优化失败仍保留原音频，编码错误则不投递。"""
+    import base64
+    import binascii
+
+    if not isinstance(encoded, str):
+        return ''
+    try:
+        raw = base64.b64decode(''.join(encoded.split()), validate=True)
+    except (ValueError, binascii.Error):
+        return ''
+    return base64.b64encode(_optimize_wav_audio(raw)).decode('ascii') if raw else ''
+
+
 class VoiceClient:
     def __init__(
         self,
@@ -412,20 +426,14 @@ class VoiceClient:
             if resp.status_code == 200:
                 data = resp.json()
                 if data.get("code") == 0 and data.get("base64"):
-                    b64 = data["base64"].strip()
-                    # 极速流优化：切除头部约 0.6s 迟滞静音 + 重采样至 QQ 官方 24000Hz 高清 Silk 规格
-                    try:
-                        import base64
-                        raw_wav = base64.b64decode(b64)
-                        optimized_wav = _optimize_wav_audio(raw_wav)
-                        b64 = base64.b64encode(optimized_wav).decode("ascii")
-                    except Exception as ex:
-                        logger.debug("音频流优化失败，降级使用原音频: %s", ex)
-
+                    b64 = _prepare_audio(data['base64'])
+                    if not b64:
+                        return None, {"error": "语音为空或编码无效", "latency_ms": latency_ms}
                     self._note_online(latency_ms)
                     cq_code = f"[CQ:record,file=base64://{b64}]"
                     return cq_code, {
                         "base64": b64,
+                        "spoken_text": clean_text,
                         "latency_ms": latency_ms,
                         "duration_est": data.get("duration_est", 0.0),
                         "metrics": data.get("metrics", {}),

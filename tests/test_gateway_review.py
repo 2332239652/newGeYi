@@ -23,6 +23,12 @@ from newGeYi.tests.test_gateway_failover import build
 
 
 class IndependentGatewayReview(unittest.TestCase):
+    def test_upstream_safety_rejection_is_not_a_provider_fault(self):
+        from newGeYi.providers.fault_policy import is_provider_fault
+
+        self.assertFalse(is_provider_fault('upstream_safety_block'))
+        self.assertTrue(is_provider_fault('http_503'))
+
     def test_inflight_probe_must_not_override_new_all_down_hold_or_soft_state(self):
         for wait in (0, 300):
             with self.subTest(wait=wait):

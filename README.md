@@ -1,11 +1,11 @@
-# 歌伊 newGeYi v2.21.0
+# 歌伊 newGeYi v2.27.4
 
 面向 [OlivOS](https://github.com/OlivOS-Team/OlivOS) 的角色扮演 AI 聊天插件：多渠道模型路由与故障转移、四层长期记忆、世界书、私聊好感度（galgame 式关系阶段）、
 剧情 / 沉浸模式与旁白、主动私聊、NovelAI 生图、表情包与语音、可视化调试台。
 
 **所有功能按需启用**——最小配置只需要一个模型渠道，就能得到一个会聊天、有记忆的群聊/私聊角色；其余能力默认关闭或保持保守，想要什么再打开什么。
 
-> 项目维护者的公开主页在爱发电：[gemiabyss](https://ifdian.net/a/gemiabyss)。功能不锁、源码全开，赞助只在额度上留位置，随意。
+> 功能不锁、源码全开，赞助只在额度上留位置，随意。
 
 ---
 
@@ -71,7 +71,7 @@
 
 | 功能 | 作用 | 默认 | 主要开关 | 说明 |
 |---|---|---|---|---|
-| 世界书 | 关键词触发的设定条目，支持阶段门槛 / 范围 / 每日谈资 | ⬜ | `worldbook_enabled` | 内容在 `data/worldbook.json`（仓库里只有最小示例，换成你自己的） |
+| 世界书 | 关键词触发的设定条目，支持阶段门槛 / 范围 / 每日谈资 | ⬜ | `worldbook_enabled` | 内容在 `data/worldbook.json`（随包附带完整设定） |
 | 剧情模式 | 切到独立的“篇章”记忆空间，剧情不污染日常记忆 | ✅ | 指令 `剧情模式开/关` `新建剧情` | 只是切换记忆空间 + 世界书检索；私聊本人可切，群聊的篇章是大家共用的，需群管/管理员切换 |
 | 沉浸模式 | 玩家扮演自设角色与她共演；亲密尺度仍随好感阶段 | ✅（仅私聊） | `immersion_enabled` | [docs/IMMERSION_MODE.md](docs/IMMERSION_MODE.md) |
 | 旁白 | 沉浸里的“跑团主持人”，推进剧情，每日有次数上限 | ✅（仅私聊） | `narrator_enabled` `narrator_daily_limit` | [docs/NARRATOR.md](docs/NARRATOR.md) |
@@ -153,7 +153,7 @@
 
 ### 生图（可选）
 
-流程：画面导演（后台模型渠道的 `image_prompt`）读取“她此刻的处境”（时间、作息、关系阶段、最近对话、状态纸条）写 NovelAI V5 提示词 → 本地规则校验（分级/世界观/按阶段分档）→ 用 V5 Full 或 Curated，并将角色参考与可选画风、服装参考组合出图 → 转 JPEG 发送。
+流程：画面导演（后台模型）读取“她此刻的处境”（时间、作息、关系阶段、最近对话、状态纸条）写 NovelAI V5 提示词 → 本地规则校验（分级/世界观/按阶段分档）→ 用 V5 Full 或 Curated，并将角色参考与可选画风、服装参考组合出图 → 转 JPEG 发送。
 群聊里的图只出普通级；带私密感的衣着只在私聊里按好感阶段放行；内衣款默认任何阶段都不画（`image_allow_intimate`）。
 
 **需要准备：**
@@ -162,7 +162,7 @@
    或把 `{"nai": "<token>"}` 放进 `plugin/data/NovelAIPainterV9/data/api_keys.json`（与同作者的画图插件共用）。
 2. **角色立绘**：把 `standard.jpg`（必需）、可选的 `travel.jpg` / `ceremony.jpg` / `casual.jpg` 放进 `data/portraits/`，见 [data/portraits/README.md](data/portraits/README.md)。
    **没有 `standard.jpg` 时生图不会开放。** 仓库不附带任何角色立绘。
-3. 换成自己的角色后，修改 `imagegen/portraits.py`（四款服装的描述与适用场景）和 `imagegen/prompt_writer.py` 开头 `SYSTEM_PROMPT` 里对角色与世界观的描述，
+3. 换成自己的角色后，修改 `imagegen/portraits.py`（四款服装描述与适用场景）和 `imagegen/prompt_writer.py` 开头 `SYSTEM_PROMPT` 里对角色与世界观的描述，
    然后用 `python tools/probe_imagegen.py --dry`（只写提示词，不花积分）和不带 `--dry` 的版本**亲眼看图**验收。
 
 **模型与参考：**默认使用 `nai-diffusion-5-full`，可在调试台「歌伊生图」中切换 `nai-diffusion-5-curated` 或兼容选项 `nai-diffusion-4-5-full`。`image_style_reference` 与 `image_outfit_reference` 可填写 `data/portraits/` 内图片文件名；角色立绘始终作为 Character Reference，另两类可组合。画面计划要求换装时跳过服装参考，避免参考图与剧情要求冲突。V5 角色/画风/服装强度各自为 0–5。
@@ -180,8 +180,6 @@
 
 用户指令：`歌伊自拍`、`歌伊画图 <想看的画面>`、`歌伊画图额度`。**仅赞助者可用**（每周 40 张（一档二档同额，周一零点重置），骰主不限，额度按发指令的人计）；
 没有可顺着画的上下文时，「自拍」会画一张简单的房间自拍占位。`image_gen_group_enabled=false` 可以只在私聊开放；角色处在作息睡眠时段（非管理员）或自我保护静默期时不接生图；主动配图一律只出普通级，每人每天最多一张。每张约 5 积分（精确参考）、耗时约 20–40 秒，走独立线程池，不占聊天线程。
-「歌伊自拍 1」或「歌伊画图 2 在窗边喝茶」可临时选择画风：1 高饱和、2 图鉴 09、3 社区 A。省略编号使用当前默认画风。
-
 全部配置键见 [docs/IMAGEGEN.md](docs/IMAGEGEN.md) 和调试台「歌伊生图」分组。
 
 ---
@@ -209,7 +207,7 @@
 要点：
 
 - `protocol`：`openai`（`/v1/chat/completions`）或 `anthropic`（`/v1/messages`）。
-- **前后台分离**：`kinds` 含 `chat` 的渠道服务前台（聊天、主动搭话、旁白）；含 `memory_curate` / `scene` / `affection` / `image_prompt` 的渠道服务后台（记忆提炼、场景纸条、好感评审、生图写词）。
+- **前后台分离**：`kinds` 含 `chat` 的渠道服务前台（聊天、主动搭话、旁白、生图提示词）；含 `memory_curate` / `scene` / `affection` 的渠道服务后台（记忆提炼、场景纸条、好感评审）。
   两条通道各自故障转移、互不影响；后台任务建议用便宜的模型。`background_provider_order` 可指定后台渠道顺序。
 - **管理员账号**也可以用环境变量 `GEYI_OWNER_IDS`（逗号分隔）提供。
 - **密钥不要写进仓库**：`api_key` 留空，用环境变量 `GEYI_KEY_<渠道名大写>`（渠道名里的非字母数字会换成下划线，例如渠道 `main-chat` 对应 `GEYI_KEY_MAIN_CHAT`），或单渠道的 `GEYI_API_KEY`。
@@ -222,13 +220,13 @@
 
 ## 5. 角色设定、世界书与素材
 
-- **角色设定**：包内 `data/role_prompt.txt` 是**出厂最小示例**，换成你自己的角色。运行时优先读 `plugin/data/newGeYi/role_prompt.webui.txt`
+- **角色设定**：包内 `data/role_prompt.txt` 包含歌伊完整人设。部署前请将两处 `0000000000` 和两处「示例昵称」替换为自己的 QQ 号和昵称，并同步修改世界书中的昵称。运行时优先读 `plugin/data/newGeYi/role_prompt.webui.txt`
   （调试台“角色”页保存的就是它），没有才读包内文件；改完发 `重载设定`。
-- **世界书**：`data/worldbook.json`（同样是最小示例）。条目支持关键词触发、`min_stage`/`max_stage`（阶段门槛，低阶段不会进 prompt）、
+- **世界书**：`data/worldbook.json`（完整世界书）。条目支持关键词触发、`min_stage`/`max_stage`（阶段门槛，低阶段不会进 prompt）、
   `scope`（private/group）、`topic`（每日谈资池）。开启需要 `worldbook_enabled: true`，改完发 `世界书重载`。
 - **表情包**：`data/emotes.json`（名称 → 文件 → 使用时机）+ 图片。查找顺序是状态目录 `plugin/data/newGeYi/emote/`、OlivOS 释放目录、包内 `data/emote/`。仓库自带的 22 张是作者自用的示例，换成自己的：改 `emotes.json`，再 `加载表情包 <文件夹>`（按文件名匹配，复制到状态目录），之后 `表情包状态` 检查缺漏。
 - **立绘**（仅生图用）：`data/portraits/`，见上。
-- 提示词和世界书是你的产品内容，请自行修改；仓库只提供框架与示例。
+- 提示词和世界书是你的产品内容，请自行修改；包内已替换个人标识。
 
 ---
 
@@ -292,7 +290,6 @@ python -m newGeYi.tools.simulate_affection
 
 ### 近期更新（完整记录见 [CHANGELOG.md](CHANGELOG.md)）
 
-- **v2.21.0**　生图支持单次数字画风、后台写词与常服；V5 可组合角色、画风与服装精确参考。
 - **v2.17.x**　生图：「歌伊自拍 / 歌伊画图」+ 主动配图，画面导演 + NovelAI 精确参考，赞助额度；自拍先找上下文、没有就画房间占位；世界书补充条目。
 - **v2.16.0**　生图原型：画面导演、立绘三款、锚点标签与验收工具。
 - **v2.15.x**　周期性主动私聊改为「随机小事 + 模型发挥」+ 本地校验；思考泄露：规则回声识别 + 重问 + 取台词。

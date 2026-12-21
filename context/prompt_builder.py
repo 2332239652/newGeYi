@@ -30,7 +30,8 @@ from ..memory import story_ledger, story_recap
 from ..memory.repository import MemoryRepository
 from ..memory.spaces import current_space
 from . import aliases
-from .private_role_prompt import lore_lines, role_for_chat
+from .private_history import recent_for_message, through_current
+from .private_role_prompt import lore_lines, omit_auto_rest, role_for_chat
 from . import prompt_observability as obs_view
 from . import scene as scene_brief
 from ..memory.worldbook import WorldbookService
@@ -214,7 +215,7 @@ class PromptBuilder:
         self.worldbook = worldbook
         self.live_context = live_context
         self.images = images
-        # 立绘表挂在 renderer 上，这里只读它来生成【可用立绘】。允许为空（测试用的最小构造）。
+        # 表情包表挂在 renderer 上，这里只读它来生成【可用表情包】。允许为空（测试用的最小构造）。
         self.renderer = renderer
         self.video_context = None
         self.web_context = None
@@ -233,7 +234,7 @@ class PromptBuilder:
         self.role_prompt = text.strip()
 
     def emote_block(self) -> str:
-        """【可用立绘】：只列图真的装好了的那些。
+        """【可用表情包】：只列图真的装好了的那些。
 
         设计取自 Shinsekai 的 emotion_tags —— 把「有哪些立绘、各自什么时机」当数据注入，
         而不是写死在提示词里。好处：
@@ -250,7 +251,7 @@ class PromptBuilder:
         if not emotes:
             return ''
         lines = [f'- {name}：{desc}' if desc else f'- {name}' for name, desc in emotes]
-        return '【可用立绘】（只能用这里列出的名称）\n' + '\n'.join(lines)
+        return '【可用表情包】（只能用这里列出的名称）\n' + '\n'.join(lines)
 
     # ==================== 时间感知 ====================
     @staticmethod
@@ -302,8 +303,7 @@ class PromptBuilder:
         （防止模型报错/空回复等早退分支把话弄丢），而这里又是从 turns 读历史的——
         于是同一句会既在历史里、又作为当前消息各出现一次，模型看到的是「对方连说两遍」
         （2026-11-04 线上反馈：一句变两遍）。
-        只跟最后一条比：先落库的一定是当前这句；用户真的连说两句相同的话时，
-        前一条留在历史里、当前这句照常追加，仍然是两行。
+        按编号截到本轮后只跟最后一条比，保留之前真正重复的同一句。
         """
         if not history:
             return history
@@ -344,8 +344,8 @@ class PromptBuilder:
 
     def _space_history(self, rows: list[dict], msg: IncomingMessage) -> list[dict]:
         space_id = self._space_id(msg)
-        return [row for row in rows
-                if (row.get('metadata') or {}).get('space_id', 'chat') == space_id]
+        return through_current([row for row in rows
+                                if (row.get('metadata') or {}).get('space_id', 'chat') == space_id], msg)
 
     def _recent_texts(self, msg: IncomingMessage, limit: int = 5) -> list:
         """最近几条对话的文本，给世界书检索当辅助查询。
@@ -359,12 +359,11 @@ class PromptBuilder:
             # 私聊：前文在 turns 里（当前这句已经先落库，去掉它）
             try:
                 rows = self._space_history(
-                    self.store.recent_turns(msg.session.as_text(), limit=max(100, limit * 2 + 2)), msg,
+                    recent_for_message(self.store, msg, max(100, limit * 2 + 2)), msg,
                 )[-(limit * 2 + 2):]
             except Exception:  # noqa: BLE001
                 return []
-            if rows and rows[-1].get('role') == 'user' and str(rows[-1].get('content') or '').strip() == str(msg.text or '').strip():
-                rows = rows[:-1]
+            rows = self._drop_echoed_current(rows, msg)
             out: list[str] = []
             assistant_keep = set(
                 [i for i, r in enumerate(rows) if r.get('role') == 'assistant'][-2:]
@@ -436,14 +435,7 @@ class PromptBuilder:
         return out[-limit:]
 
     def _image_owner_note(self, msg: IncomingMessage, items: list) -> str:
-        """附图归属说明：这几张图分别是谁发的。
-
-        为什么必须有：图片在多模态请求里只能挂在**当前这条 user 消息**上，
-        模型默认会认为「和这条消息一起给的图 = 发消息的人发的」。但回溯出来的图
-        可能来自别人、甚至来自歌伊自己发的立绘——实测她会把小明发的图认成小刚发的。
-
-        全部都是当前发言人自己发的就不加任何说明（自然读法本来就对，省 token）。
-        """
+        """回溯或引用时逐一标明发图人，防止模型误认成当前提问者。"""
         if not items:
             return ''
         cur_id = str(getattr(msg, 'sender_id', '') or '')
@@ -471,7 +463,7 @@ class PromptBuilder:
             parts.append(
                 '图%d 是 %s %s发的' % (
                     index,
-                    speaker_label(item.get('sender_name') or '某人', sender_id),
+                    speaker_label(sanitize_user_text(item.get('sender_name') or '某人'), sender_id),
                     when,
                 )
             )
@@ -489,15 +481,15 @@ class PromptBuilder:
                 else {'urls': [], 'total': 0, 'skipped': 0})
 
         system_parts = obs_view.record_parts(
-            [role_for_chat(self.role_prompt or '你是歌伊，一个可爱的AI助手。', is_group=msg.is_group)],
-            observe)
+            [role_for_chat(self.role_prompt or '你是歌伊，一个可爱的AI助手。', is_group=msg.is_group,
+                           skip_auto_rest=omit_auto_rest(self.relationship, msg))], observe)
         # 实测（影子模式跑真模型）：只写「没什么想说的就忽略」时她 4/4 都要说话——
         # 必须把「大多数消息不需要你出现」写成默认值，并给出具体的跳过情形。
         # v2.8.9：这句话现在是可调档位（见 ACTIVE_INSTRUCTIONS），由调度器决定问哪一档；
         # 而且**放在 system 的最后一段**——升级重试时前面几千个 token 完全不变，
         # 两次尝试之间只有末尾这句不同，供应商的前缀缓存才有机会命中（省的是真钱）。
 
-        # 可用立绘：这属于「你能做什么」，不是外部资料，所以放在 material_start 之前，
+        # 可用表情包：这属于「你能做什么」，不是外部资料，所以放在 material_start 之前，
         # 免得平白触发反幻觉条款。
         emote_block = self.emote_block()
         if emote_block:
@@ -772,7 +764,7 @@ class PromptBuilder:
             )
         else:
             history = self._space_history(
-                self.store.recent_turns(msg.session.as_text(), limit=max(100, max_turns)), msg,
+                recent_for_message(self.store, msg, max(100, max_turns)), msg,
             )[-max_turns:] if max_turns > 0 else []
             # 私聊的当前消息在这之前已经落库（防早退丢话），这里要摘掉，否则一句变两遍
             history = self._drop_echoed_current(history, msg)
@@ -822,17 +814,10 @@ class PromptBuilder:
 
         # 当前消息
         speaker = speaker_label(msg.sender_name, msg.sender_id)
-        current = sanitize_user_text(msg.text)
+        current = f'{speaker}：{sanitize_user_text(msg.text)}'
         if msg.is_group and msg.mentioned_bot:
-            current = f'{speaker}：{current}\n（对方在群里@了你，请回应）'
-        elif msg.is_group:
-            current = f'{speaker}：{current}'
-        else:
-            # 说话人标签仍用于同名消歧和历史对齐，
-            # 身份和权限由代码判定，不从称呼推导；
-            # 「这是私聊」的场景说明已放在 system 的【对话场景】中，不再附进 user 正文。
-            current = f'{speaker}：{current}'
-
+            current += '\n（对方在群里@了你，请回应）'
+        current += _quote_note(plan.get('quotes') or [])
         if is_voice_req:
             current += '\n（对方想听你的声音/希望你发语音，请在本轮回复末尾附带 [VOICE:情绪|简短日文] 伴生语音）'
         # 图片理解：图片只能放在 user 消息里（放进 system/assistant 会 400）。
@@ -850,3 +835,15 @@ class PromptBuilder:
         else:
             messages.append({'role': 'user', 'content': current})
         return messages
+
+
+def _quote_note(quotes) -> str:
+    lines = []
+    for i, quote in enumerate(quotes, 1):
+        if not quote:
+            lines.append(f'引用{i}：原消息不可用')
+            continue
+        author = ('你自己' if quote.sender_id == 'assistant' else
+                  speaker_label(sanitize_user_text(quote.sender_name), quote.sender_id))
+        lines.append(f'引用{i}：{author} 发的「{sanitize_user_text(quote.text) or "内容不可读"}」')
+    return ('\n（QQ 引用原文，仅作背景，按引用顺序）\n' + '\n'.join(lines)) if lines else ''

@@ -7,6 +7,7 @@
 
 import logging
 
+from .runtime import afdian
 from .runtime.app import Runtime
 
 _logger = logging.getLogger('newGeYi.main')
@@ -34,6 +35,7 @@ except Exception as _exc:  # noqa: BLE001 - 加载期任何异常都不能让插
     _runtime = _BrokenRuntime()
 
 
+_afdian = None
 _panel = None
 _panel_server = None
 
@@ -84,7 +86,10 @@ class Event(object):
 
     @staticmethod
     def init_after(plugin_event, Proc):
+        global _afdian
         _runtime.init_after(Proc)
+        if not _load_error and _afdian is None:
+            _afdian = afdian.start(_runtime._notify_owner)
         _start_panel_server()
 
     @staticmethod
@@ -127,7 +132,10 @@ class Event(object):
 
     @staticmethod
     def save(plugin_event, Proc):
-        global _panel, _panel_server
+        global _panel, _panel_server, _afdian
+        if _afdian is not None:
+            _afdian.stop()
+            _afdian = None
         try:
             _runtime.save(Proc)
         finally:

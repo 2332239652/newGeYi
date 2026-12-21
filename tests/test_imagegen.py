@@ -366,6 +366,19 @@ class WriterTest(unittest.TestCase):
         plan, _ = pw.PromptWriter(gw).write(Situation(stage=1, request='画内衣'))
         self.assertTrue(plan.decline)
 
+    def test_explicit_outfit_decline_stops_without_a_later_retry(self):
+        declined = json.dumps({'decline': True, 'decline_reason': '这个要求不太合适。'})
+        gw = FakeGateway([declined])
+        plan, trace = pw.PromptWriter(gw).write(
+            Situation(request='在湖边散步，微笑着看向镜头'), locked_outfit=True, model='nai-diffusion-5-full',
+        )
+        self.assertIsNone(plan)
+        self.assertEqual(1, len(gw.requests))
+        self.assertIn('婉拒', trace[0][1])
+        system = gw.requests[0][0].messages[0]['content']
+        self.assertIn('不得因“没有换装依据”或换装本身而婉拒', system)
+        self.assertIn('用户写在【对方点名想看的画面】中的动作、表情、地点、镜头和构图要求都要保留', system)
+
     def test_system_prompt_mentions_portraits_and_constraints(self):
         system = pw.build_messages(self.sit)[0]['content']
         for key in portraits.portrait_keys():

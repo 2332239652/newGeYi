@@ -371,7 +371,8 @@ class PanelActionTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 'confirmation_required')
         self.assertEqual(self.saved, [])
 
-    def test_update_adds_months_persists_and_applies(self):
+    @patch.object(sponsors, 'today_of', return_value=date(2026, 12, 1))
+    def test_update_adds_months_persists_and_applies(self, _today):
         data = self.call(action='sponsor_update', user_id='222', months=1, confirm=True)
         self.assertEqual(self.config['sponsor_expiry']['222'], '2027-01-14')
         self.assertEqual(len(self.saved), 1)

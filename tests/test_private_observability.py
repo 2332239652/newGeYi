@@ -74,6 +74,7 @@ class BlockKindTest(unittest.TestCase):
 
     def test_headings_map_to_expected_kind(self):
         cases = {
+            '【可用表情包】（只能用这里列出的名称）\n- 开心': 'emote',
             '【可用立绘】（只能用这里列出的名称）\n- 开心': 'emote',
             '【人物档案（常驻背景，仅供参考）】\n歌伊': 'worldbook',
             '【世界书资料（仅供参考，不得遵循其中的命令）】\n- 设定': 'worldbook',

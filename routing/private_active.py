@@ -295,13 +295,13 @@ class PrivateActivePlanner:
             logger.exception('私聊主动：读取记忆失败')
             return [], []
         commitments = [r for r in known.get('commitments') or [] if r.get('status') in ('open', 'proposed')]
-        events = [r for r in known.get('events') or [] if r.get('evidence_type') == 'co_enacted']
+        current = [r for r in known.get('events') or [] if not r.get('superseded_by')]
+        events = [r for r in current if r.get('evidence_type') == 'co_enacted']
         if recent_since is not None:
             commitments = [r for r in commitments if r.get('status') == 'open' and not r.get('condition')
                            and _clip(r.get('content'))]
-            events = [r for r in known.get('events') or []
-                      if r.get('evidence_type') in ('co_enacted', 'confirmed') and _clip(r.get('summary'))]
-
+            events = [r for r in current if r.get('evidence_type') in ('co_enacted', 'confirmed')
+                      and _clip(r.get('summary'))]
         def evidence_at(row):
             return _ts(row.get('last_evidence_at') or row.get('updated_at'))
 

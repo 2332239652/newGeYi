@@ -10,6 +10,7 @@ import tempfile
 import time
 import types
 import unittest
+from contextlib import nullcontext
 
 _SCRATCH = tempfile.mkdtemp(prefix='geyi_image_service_tests_')
 os.environ.setdefault('GEYI_DATA_DIR', _SCRATCH)
@@ -43,6 +44,9 @@ class FakeStore:
     def __init__(self):
         self.settings = {}
         self.turns = []
+
+    def transaction(self):
+        return nullcontext()
 
     def get_setting(self, key, default=None):
         value = self.settings.get(key)
@@ -354,7 +358,7 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(1, len(req.references))
         self.assertEqual(portraits.load_portrait('travel'), req.references[0]['image'])
         self.assertEqual('character', req.references[0]['type'])
-        self.assertEqual([5.0], nai.build_body(req, 1)['parameters']['director_reference_strength_values'])
+        self.assertEqual([2.5], nai.build_body(req, 1)['parameters']['director_reference_strength_values'])
         self.assertNotIn('white long coat', req.prompt)
         self.assertTrue(req.prompt.startswith(prompt_writer.DEFAULT_ARTIST.split(',')[0]))
         self.assertIn('rating:general', req.prompt)
@@ -725,7 +729,9 @@ class IntegrationTest(unittest.TestCase):
         from newGeYi.imagegen.styles import STYLE_PRESETS
         from newGeYi.routing.commands import CommandRouter
 
-        for command, style in (('歌伊自拍1', '1'), ('歌伊画图：２ 在窗边喝茶', '2'), ('歌伊自拍 3', '3')):
+        for command, style in (('歌伊自拍1', '1'), ('歌伊画图：２ 在窗边喝茶', '2'), ('歌伊自拍 3', '3'),
+                               ('歌伊自拍 4', '4'), ('歌伊自拍 5', '5'),
+                               ('歌伊自拍 6', '6'), ('歌伊自拍 7', '7')):
             with self.subTest(command=command):
                 service, runtime, client = make_service(image_artist='artist:old-default')
                 runtime.image_service = service
@@ -745,8 +751,8 @@ class IntegrationTest(unittest.TestCase):
         service, runtime, client = make_service()
         runtime.image_service = service
         router = CommandRouter(runtime)
-        self.assertTrue(router.try_handle(say('歌伊画图 4 在窗边喝茶')))
-        self.assertIn('请选择 1、2 或 3', runtime.replies[-1])
+        self.assertTrue(router.try_handle(say('歌伊画图 8 在窗边喝茶')))
+        self.assertIn('请选择 1–7', runtime.replies[-1])
         self.assertFalse(router.try_handle(say('歌伊自拍 好不好看')))
         self.assertEqual([], client.requests)
         self.assertEqual(0, quota.used_this_week(runtime.store, UID))

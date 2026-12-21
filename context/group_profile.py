@@ -22,6 +22,8 @@ import logging
 import threading
 import time
 
+from ..storage.database import is_private_session_key
+
 logger = logging.getLogger('newGeYi.group')
 
 CACHE_TTL = 12 * 3600
@@ -79,7 +81,12 @@ class GroupProfile:
             target=self._fetch_worker, args=(session_key, event, group_id),
             name='geyi-group-profile', daemon=True,
         )
-        thread.start()
+        try:
+            thread.start()
+        except RuntimeError:
+            with self._lock:
+                self._inflight.discard(session_key)
+            logger.warning('无法启动群人数刷新线程，暂用默认额度', exc_info=True)
 
     def _fetch_worker(self, session_key: str, event, group_id) -> None:
         try:
@@ -92,6 +99,7 @@ class GroupProfile:
         finally:
             with self._lock:
                 self._inflight.discard(session_key)
+            self.store.close()
 
     def fetch(self, event, group_id) -> int:
         """同步取群人数（只在后台线程里调）。取不到返回 0。"""
@@ -136,7 +144,7 @@ class GroupProfile:
 
     def allow(self, session_key: str) -> tuple:
         """这个群今天还能不能调模型。返回 (是否允许, 说明)。"""
-        if not self.config.get('group_quota_enabled', False):
+        if not self.config.get('group_quota_enabled', False) or is_private_session_key(session_key):
             return True, ''
         info = self.quota_for(session_key)
         used = self.used_today(session_key)

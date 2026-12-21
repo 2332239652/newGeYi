@@ -24,7 +24,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from ..memory.immersion import is_immersion
-from ..memory.worldbook import WorldbookService, _STOP_BIGRAMS, tokenize
+from ..memory.worldbook import WorldbookService
 from ..models import IncomingMessage, ModelRequest, SessionKey
 from ..routing.group_other_ai import QQ_RE
 from ..runtime import sponsors
@@ -36,12 +36,11 @@ from .stages import (EVENTS, FACT_LIMIT_BY_STAGE, FEELINGS, MAX_STAGE, MILESTONE
 from .state import (BAD_TAGS, Outcome, Relation, allowed_advance, apply_delta, apply_presence,
                     complete_event, day_key, is_narration_hijack, is_repeat, is_trivial,
                     params_from_config, set_stage)
+from .topic_delivery import TOPIC_TOLD_KEEP, TOPIC_TURNS_PER_DAY, record_delivered_topic
 
 logger = logging.getLogger('newGeYi.relationship')
 
 MOOD_HOURS = 6
-TOPIC_TURNS_PER_DAY = 2
-TOPIC_TOLD_KEEP = 40
 _EVENT_BLOCKED_TAGS = BAD_TAGS | {'overstep', 'judge_fail'}
 # 刚升级后，"关系"指令里的那句关系提示保留多久（之后自然不再出现，不写数据库）。
 STAGE_UP_HINT_SECONDS = 24 * 3600
@@ -84,18 +83,6 @@ def _thunder_before_messages(rel: Relation, messages, fallback_at: float) -> flo
     if disclosed_at and all((item.received_at or fallback_at) > disclosed_at for item in messages):
         return disclosed_at
     return 0.0
-
-
-def _topic_mentioned(topic_text: str, reply_text: str) -> bool:
-    """判断歌伊本轮的回复是否实际上提起了今日谈资（至少重合 2 个非虚词二元组）。"""
-    if not topic_text or not reply_text:
-        return False
-    ignore = _STOP_BIGRAMS | {'歌伊', '今天', '刚才', '现在', '有点', '一点', '觉得', '怀疑', '正在'}
-    t_tokens = {tok for tok in tokenize(topic_text) if len(tok) >= 2 and tok not in ignore}
-    if not t_tokens:
-        return False
-    r_tokens = set(tokenize(reply_text))
-    return len(t_tokens & r_tokens) >= 2
 
 
 class RelationshipService:
@@ -558,12 +545,15 @@ class RelationshipService:
         with self._lock_for(uid), self.store.transaction():
             generation = self.store.forget_generation('relationship', uid)
             rel = self.load(uid)
+            if rel.stage == MAX_STAGE and rel.affection >= self.params().max_affection:
+                if record_delivered_topic(rel, reply_text, immersion or rel.thunder_pending):
+                    self.save(rel)
+                return
             sources = msg.coalesced_messages or (msg,)
             thunder_disclosed_at = _thunder_before_messages(rel, sources, interaction_at)
             if not immersion and rel.thunder_pending and not rel.flags.get('event_F_disclosed_at'):   # 沉浸篇章里事件暂停
                 excerpt = thunder_disclosure_excerpt(reply_text)
                 if excerpt:
-                    # 记录实际送达的披露。当前用户消息在它之前，不能作为回应。
                     rel.flags['event_F_disclosure'] = excerpt
                     rel.flags['event_F_disclosed_at'] = delivered_at
                     rel.flags['event_F_response_turns'] = 0
@@ -602,13 +592,7 @@ class RelationshipService:
                             thunder_disclosed_at: float = 0.0, immersion: bool = False) -> dict:
         """处理一轮互动；history 为本轮之前的冻结历史，judge 可注入测试。
 
-        `immersion=True`（沉浸篇章）与日常的差别，全部集中在这个函数里：
-          * 括号旁白不算「劫持」——玩家本来就在描写自己角色的行动；
-          * 评审提示多一段沉浸校准（judge.py）；
-          * 加分按 `immersion_affection_scale` 折算（日上限、递减、标签上限照旧）；
-          * 超前不扣分也不加分（日常是 -1）；真正恶劣的 lie/rude 照扣；
-          * 羁绊事件与每日谈资暂停（它们是教会场景的固定演出，会和玩家自设剧情打架）；
-          * `immersion_affection_enabled` 关掉时整轮不评审、不结算。
+        沉浸篇章允许括号旁白、暂停羁绊事件和每日谈资；加分折算，恶劣互动仍可扣分。
         """
         now = time.time() if now is None else now
         p = self.params()
@@ -622,6 +606,10 @@ class RelationshipService:
             if generation != current:
                 return {'discarded': True, 'reason': 'forgotten'}
             rel = self.load(uid)
+            if rel.stage == MAX_STAGE and rel.affection >= p.max_affection:
+                if record_delivered_topic(rel, reply_text, immersion or rel.thunder_pending):
+                    self.save(rel)
+                return {'discarded': True, 'reason': 'affection_cap'}
         # 直接调用也只采一次快照；显式 history 的空元组表示确实没有前序消息。
         if history is None:
             history = self.store.recent_turns(session_key, limit=10)
@@ -666,6 +654,10 @@ class RelationshipService:
                 return {'discarded': True, 'reason': 'forgotten'}
             # 同代际下其他本地写入也可能已发生，应用评审时重载最新状态。
             rel = self.load(uid)
+            if rel.stage == MAX_STAGE and rel.affection >= p.max_affection:
+                if record_delivered_topic(rel, reply_text, immersion or rel.thunder_pending):
+                    self.save(rel)
+                return {'discarded': True, 'reason': 'affection_cap'}
             stage_before, aff_before = rel.stage, rel.affection
             trivial = is_trivial(user_text, int(self.config.get('galgame_judge_min_chars', 4)))
             spam = is_repeat(user_text, recent_users, text_similarity,
@@ -728,14 +720,12 @@ class RelationshipService:
                         applied += out.applied
                         total.stage_after = rel.stage
             else:
-                # 刷屏不再吞掉「今日首次互动」的加成：以前 spam 会连 +1 一起跳过，
-                # 等于同一件事罚两次（2026-11-10 抽查：1255975453 只说了 1 句就从 2.0 掉到 1.0）。
+                # 刷屏惩罚不吞掉今日首次互动加成。
                 if not trivial and day_key(now) != rel.last_day:
                     applied += apply_presence(rel, now, p).applied
                 out = apply_delta(rel, raw, tag, now, p, scale=imm_scale if immersion else 1.0)
                 applied += out.applied
-                # apply_delta 会写回 diminished/daily_cap/locked 等限流 note，不能丢：
-                # 和评审 note 合并成一条（评审 note 在前），日志和 relationship_log 都看得到。
+                # 评审和状态机的备注都保留在日志里。
                 note = _merge_notes(note, out.note)
                 total.event_started = out.event_started
                 if not trivial and verdict and verdict.get('mood'):
@@ -770,26 +760,10 @@ class RelationshipService:
                     note = _merge_notes(note, ev_out.note or f'event_{pending}_done')
                 total.stage_after = rel.stage
 
-            # 主动谈资消耗判定：若本轮回复里已经实际提起了今日谈资，标记为已讲并停止后续轮次重复注入；
-            # 若当日注入次数已用尽仍未提起，记为 last_unspoken_topic，不污染 told_topics。
-            if (not thunder_pending and rel.flags.get('topic_text') and not rel.flags.get('topic_spoken')
-                    and not immersion):             # 沉浸篇章不注入谈资，也就谈不上"提没提"
-                t_text = str(rel.flags.get('topic_text') or '')
-                t_id = str(rel.flags.get('topic_id') or '')
-                if _topic_mentioned(t_text, reply_text):
-                    rel.flags['topic_spoken'] = True
-                    rel.flags['topic_n'] = TOPIC_TURNS_PER_DAY
-                    if t_id:
-                        told = list(rel.flags.get('told_topics') or [])
-                        if t_id not in told:
-                            told.append(t_id)
-                        rel.flags['told_topics'] = told[-TOPIC_TOLD_KEEP:]
-                elif int(rel.flags.get('topic_n') or 0) >= TOPIC_TURNS_PER_DAY and t_id:
-                    rel.flags['last_unspoken_topic'] = t_id
+            record_delivered_topic(rel, reply_text, immersion or thunder_pending)
 
             if rel.stage > stage_before:
-                # 下一轮注入一次"关系近了一步"的演出提示（block_for 读完即清），
-                # 同时让「关系」指令在 24 小时内带上对应的一句关系提示。
+                # 下一轮提示阶段变化，「关系」指令中保留 24 小时。
                 rel.flags['stage_up_cue'] = int(rel.stage)
                 rel.flags['stage_up_hint'] = int(rel.stage)
                 rel.flags['stage_up_hint_at'] = float(now)

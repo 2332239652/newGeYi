@@ -2,7 +2,7 @@
 """歌伊生图服务（docs/IMAGEGEN.md）：把 imagegen/ 接上命令、主动私聊、额度和发送。
 
 两种触发（骰主 2026-11-22 定）：
-- **用户主动**：「歌伊自拍」「歌伊画图 <画面>」，群聊私聊都能用，**赞助者**才有额度（二档 5 张/天、一档 3 张/天，骰主不限）；
+- **用户主动**：「歌伊自拍」「歌伊画图 <画面>」，群聊私聊都能用，**赞助者**才有额度（按周计，骰主不限）；
 - **歌伊主动**：挂在周期性主动私聊后面，按概率带一张图，**不占用户额度**，每人每天最多一张（`image_proactive_*`，默认关）。
 
 生图要二十多秒，所以：先回一句符合设定的话（「📸 等我整理下头纱～」这类，见 ACK_*），任务进**独立的小线程池**（不占聊天调度的 worker），画完单独发一条。
@@ -20,16 +20,18 @@ import random
 import secrets
 import threading
 import time
-import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from ..config import get_state_dir
+from ..context import image_attachments
 from ..imagegen import client as nai
-from ..imagegen import portraits, prompt_writer, quota
+from ..imagegen import outfit as outfit_mode
+from ..imagegen import portraits, prompt_writer, quota, style_selection
 from ..imagegen.situation import Situation
 from ..imagegen.styles import STYLE_PRESETS
 from ..presentation.renderer import SEND_AT, SEND_IMAGE, escape_message_text
+from ..storage.safety import attributed
 from . import sponsors
 
 logger = logging.getLogger('newGeYi.image_service')
@@ -53,6 +55,7 @@ MAX_REQUEST_CHARS = 120
 OUTPUT_KEEP_SECONDS = 24 * 3600
 # 「她此刻在做什么」的上下文只认最近 2 小时内的（与状态纸条的有效期一致）；更早的话不能当现在
 CONTEXT_FRESH_SECONDS = 2 * 3600
+V5_SCENE_CHARACTER_STRENGTH = 2.5
 
 
 def resolve_token(config: dict) -> str:
@@ -83,9 +86,11 @@ class ImageService:
         self._client_factory = client_factory
         self._executor = executor
         self._lock = threading.Lock()
+        self._closed = False
         self._busy = set()
         self._pending = 0
         self._last_at = {}
+        self._outfit_requests = outfit_mode.PendingOutfits()
 
     # ---------------- 配置 ----------------
     @property
@@ -103,17 +108,23 @@ class ImageService:
             return float(default)
 
     def shutdown(self) -> None:
-        if self._executor is not None:
-            try:
-                self._executor.shutdown(wait=False)
-            except Exception:  # noqa: BLE001
-                pass
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            pool = self._executor
+        if pool is not None:
+            # 已排队的任务仍进入 _run，走 finally 退回占位，不再发起新的生成。
+            pool.shutdown(wait=False)
 
     def _pool(self):
-        if self._executor is None:
-            workers = max(1, min(4, int(self._num('image_max_concurrent', 2))))
-            self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='geyi-image')
-        return self._executor
+        with self._lock:
+            if self._closed:
+                raise RuntimeError('生图服务已关闭')
+            if self._executor is None:
+                workers = max(1, min(4, int(self._num('image_max_concurrent', 2))))
+                self._executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='geyi-image')
+            return self._executor
 
     def _client(self):
         if self._client_factory is not None:
@@ -136,8 +147,13 @@ class ImageService:
         # 不写各档张数：菜单/公开文案里不出现档位和额度（2026-11-11 骰主定，免得「凭什么他有 5 张我只有 3 张」）
         return '拍照是赞助者的小福利哦～支持一下歌伊的话就能解锁啦（赞助到期后会暂停）。'
 
-    def request(self, msg, request_text: str) -> str:
+    def style_text(self, msg, mode: str, value: str = '') -> str:
+        return style_selection.preference_text(self.r.store, str(msg.sender_id), mode, value)
+
+    def request(self, msg, request_text: str, *, change_outfit: bool = False) -> str:
         """用户要图：返回要回给用户的话（空串 = 静默）。通过所有检查后任务已进线程池。"""
+        if self._closed:
+            return ''
         if not self.enabled():
             return '拍照的功能暂时没有开放哦。'
         if msg.is_group and not self.cfg.get('image_gen_group_enabled', True):
@@ -152,17 +168,30 @@ class ImageService:
         limit = quota.weekly_limit(self.cfg, uid, is_master)
         if limit == 0:
             return self._not_sponsor_text()
-        request_text = ' '.join(str(request_text or '').split())
-        head, _, scene = request_text.partition(' ')
-        style = ''
-        if head.isdecimal() and (len(head) == 1 or not scene):
-            style = unicodedata.normalize('NFKC', head)
-            if style not in STYLE_PRESETS:
-                return '画风编号请选择 1、2 或 3。'
-            request_text = scene
+        outfit_text = request_text
+        try:
+            style, request_text = style_selection.split_request(request_text)
+        except ValueError as exc:
+            return str(exc)
+        reference = None
+        if change_outfit:
+            if outfit_mode.scene_conflicts(request_text):
+                return outfit_mode.CONFLICT
+            try:
+                reference = self._outfit_reference(msg)
+            except ValueError as exc:
+                return str(exc)
+            if not reference.attachment:
+                return self._outfit_requests.remember(msg, outfit_text, time.monotonic())
+            self._outfit_requests.take(msg, time.monotonic())
+            request_text = request_text or outfit_mode.DEFAULT_SCENE
+        style = style or style_selection.user_style(self.r.store, uid)
         request_text = request_text[:MAX_REQUEST_CHARS] or SELFIE_REQUEST
         now = time.time()
+        units = outfit_mode.QUOTA_UNITS if change_outfit else 1
         with self._lock:
+            if self._closed:
+                return ''
             if uid in self._busy:
                 return BUSY_TEXT
             gap = self._num('image_user_cooldown_seconds', 20)
@@ -170,22 +199,45 @@ class ImageService:
                 return '稍等一下下再来嘛，我手还没歇好～'
             if self._pending >= int(self._num('image_max_pending', 6)):
                 return '现在排队的人有点多，等一会儿再来找我吧～'
-            if not quota.reserve(self.r.store, uid, limit, now):
+            if not quota.reserve(self.r.store, uid, limit, now, units=units):
+                if change_outfit:
+                    return '换装需要 2 张额度，这周剩余次数不足。'
                 return f'这周的次数用完啦（每周 {limit} 张），下周一再来～'
             self._busy.add(uid)
             self._pending += 1
             self._last_at[uid] = now
         job = {'msg': msg, 'uid': uid, 'request': request_text, 'mode': 'user', 'now': now, 'master': is_master,
-               'selfie': is_selfie(request_text), 'style': style}
+               'selfie': not change_outfit and is_selfie(request_text), 'style': style, 'outfit_mode': reference,
+               'quota_units': units}
         try:
             self._pool().submit(self._run, job)
         except Exception:  # noqa: BLE001
             logger.exception('生图任务提交失败')
             self._finish(job, refund=True)
-            return '好像出了点小状况，次数没扣，稍后再试～'
-        left = '' if limit is None else f'（这周还剩 {max(0, limit - quota.used_this_week(self.r.store, uid))} 张）'
+            return '' if self._closed else '好像出了点小状况，次数没扣，稍后再试～'
+        left = '' if limit is None else f'（这周还剩 {max(0, limit - quota.used_this_week(self.r.store, uid, now))} 张）'
         ack = random.choice(ACK_SELFIE if job['selfie'] else ACK_SCENE)
         return f'{ack}（大概要等半分钟）{left}'
+
+    def receive_outfit_picture(self, msg) -> bool:
+        if not image_attachments.has_attachment(msg.raw_text):
+            return False
+        scene = self._outfit_requests.take(msg, time.monotonic())
+        if scene is None:
+            return False
+        reply = self.request(msg, scene, change_outfit=True)
+        if reply:
+            self.r.reply(msg, escape_message_text(reply))
+        return True
+
+    def _outfit_reference(self, msg):
+        try:
+            attachment = image_attachments.current_attachment_ref(msg.raw_text)
+        except image_attachments.MultipleAttachments as exc:
+            raise ValueError(outfit_mode.ONE_IMAGE_ERROR) from exc
+        except ValueError as exc:
+            raise ValueError(outfit_mode.ATTACHMENT_ERROR) from exc
+        return outfit_mode.attachment_reference(self.cfg, attachment)
 
     # ---------------- 歌伊主动：主动私聊之后 ----------------
     def maybe_proactive(self, msg, text: str, stage: int, seed_text: str = '', now: float | None = None) -> bool:
@@ -198,9 +250,11 @@ class ImageService:
             uid = str(msg.sender_id)
             now = time.time() if now is None else now
             with self._lock:
-                if uid in self._busy or self._pending >= int(self._num('image_max_pending', 6)):
+                if (self._closed or uid in self._busy
+                        or self._pending >= int(self._num('image_max_pending', 6))):
                     return False
-                if not quota.reserve_proactive(self.r.store, uid, int(self._num('image_proactive_daily_per_user', 1)), now):
+                daily_limit = int(self._num('image_proactive_daily_per_user', 1))
+                if not quota.reserve_proactive(self.r.store, uid, daily_limit, now):
                     return False
                 self._busy.add(uid)
                 self._pending += 1
@@ -240,14 +294,15 @@ class ImageService:
                 if job['mode'] == 'proactive':
                     quota.release_proactive(self.r.store, job['uid'], job['now'])
                 else:
-                    quota.release(self.r.store, job['uid'], job['now'])
+                    quota.release(self.r.store, job['uid'], job['now'], units=job.get('quota_units', 1))
             except Exception:  # noqa: BLE001
                 logger.exception('生图额度退回失败')
 
     def _run(self, job: dict) -> None:
         refund = True
         try:
-            refund = not self.process(job)
+            if not self._closed:
+                refund = not self.process(job)
         except Exception:  # noqa: BLE001 - 线程里的异常不能悄悄吞掉，也不能让额度卡死
             logger.exception('生图任务失败 | …%s', job['uid'][-4:])
             self._say(job, '拍到一半出了点问题，这次不扣次数，稍后再试试～')
@@ -255,7 +310,7 @@ class ImageService:
             self._finish(job, refund)
 
     def _say(self, job: dict, text: str) -> None:
-        if job['mode'] == 'proactive' or not text:
+        if self._closed or job['mode'] == 'proactive' or not text:
             return                                           # 主动配图失败/婉拒都不打扰对方
         msg = job['msg']
         try:
@@ -301,7 +356,7 @@ class ImageService:
             pass
         try:
             from ..context import scene as scene_mod  # noqa: PLC0415
-            sit.scene_brief = scene_mod.to_prompt(store, session_key, self.cfg)
+            sit.scene_brief = scene_mod.to_prompt(store, session_key, self.cfg, now=job['now'], space_id='chat')
         except Exception:  # noqa: BLE001
             logger.debug('读取状态纸条失败', exc_info=True)
         try:
@@ -314,9 +369,11 @@ class ImageService:
                     continue
                 if msg.is_group and row.get('role') == 'user' and str(row.get('sender_id') or '') != uid:
                     continue                                  # 群聊只带请求者自己的话，别把别人的聊天带进画面
+                if msg.is_group and row['role'] == 'assistant' and str(meta.get('recipient_id') or uid) != uid:
+                    continue  # 明确回复给别人的话也不能充当请求者的上文。
                 stamp = float(row.get('created_at') or job['now'])
-                if job['now'] - stamp > CONTEXT_FRESH_SECONDS:
-                    continue                                  # 两小时前的话不代表她「此刻」在做什么
+                if not 0 <= job['now'] - stamp <= CONTEXT_FRESH_SECONDS:
+                    continue  # 排队后才发生的对话和两小时前的旧话都不属于请求时的上下文。
                 if str(row.get('content') or '').strip():
                     dialogue.append((row['role'], str(row['content'])))
             sit.dialogue = dialogue[-8:]
@@ -332,19 +389,35 @@ class ImageService:
         """有没有可以「顺着」画的上下文：新鲜的状态纸条、两小时内的对话、她刚说的话，或主动私聊带来的小事。"""
         return bool(sit.scene_brief or sit.dialogue or sit.her_last_text or sit.seed_text)
 
+    @attributed
     def process(self, job: dict) -> bool:
         """同步执行一个任务；返回是否真的出图并发送（决定额度扣不扣）。"""
         msg = job['msg']
         session_key = msg.session.as_text()
         sit = self.build_situation(job)
+        costume = job.get('outfit_mode')
+        if costume and costume.attachment:
+            try:
+                picture = image_attachments.read_attachment_bytes(self.r.images, costume.attachment)
+                costume = outfit_mode.resolve_attachment(costume, picture)
+            except (OSError, ValueError):
+                self._say(job, outfit_mode.ATTACHMENT_ERROR)
+                return False
+            job = {**job, 'outfit_mode': costume}
         if job.get('selfie') and not self.has_context(sit):
             # 没有任何可顺着的上下文：不调写词模型，直接出一张简单的房间自拍占位
             plan, trace = prompt_writer.placeholder_plan(sit), [(0, 'placeholder')]
         else:
             writer = prompt_writer.PromptWriter(self.r.gateway,
                                                 allow_intimate=bool(self.cfg.get('image_allow_intimate', False)))
-            plan, trace = writer.write(sit, session_key=session_key)
+            model = costume.model if costume else nai.normalize_model(
+                self.cfg.get('image_gen_model', 'nai-diffusion-5-full'),
+            )
+            plan, trace = writer.write(sit, session_key=session_key, locked_outfit=costume is not None, model=model)
         if plan is None:
+            if costume and any(detail == outfit_mode.CONFLICT for _, detail in trace):
+                self._say(job, outfit_mode.CONFLICT)
+                return False
             logger.warning('生图：画面导演没写出合格计划 | …%s | %s', job['uid'][-4:], trace)
             self._say(job, '这次没想好怎么拍，次数没扣，再试一次吧～')
             return False
@@ -352,18 +425,12 @@ class ImageService:
             logger.info('生图：婉拒 | …%s | 阶段=%s | %s', job['uid'][-4:], sit.stage, plan.decline_reason[:40])
             self._say(job, plan.decline_reason or '这个……不太好意思画啦。')
             return False
-        artist = STYLE_PRESETS.get(job.get('style')) or str(self.cfg.get('image_artist') or '').strip()
-        req = prompt_writer.assemble(plan, artist=artist or prompt_writer.DEFAULT_ARTIST)
-        req.model = nai.normalize_model(self.cfg.get('image_gen_model', 'nai-diffusion-5-full'))
-        strength = 1.0 if req.model == nai.MODEL_V45_FULL else nai.MAX_V5_REFERENCE_STRENGTH
-        refs = [{'image': portraits.load_portrait(plan.outfit_ref), 'type': 'character', 'strength': strength}]
-        style = portraits.load_optional_reference(self.cfg.get('image_style_reference', ''))
-        if style:
-            refs.append({'image': style, 'type': 'style', 'strength': 1.0})
-        outfit = portraits.load_optional_reference(self.cfg.get('image_outfit_reference', ''))
-        if outfit and not plan.outfit_note:
-            refs.append({'image': outfit, 'type': 'outfit', 'strength': 1.0})
-        req.references = refs
+        if self._closed:
+            return False
+        safety = getattr(self.r.store, 'safety', None)
+        if safety and not safety.check(msg.session.target_id if msg.is_group else '', msg.sender_id, 'image'):
+            return False
+        req = self._make_image_request(job, plan)
         started = time.time()
         try:
             result = self._client().generate(req)
@@ -375,12 +442,17 @@ class ImageService:
             logger.warning('生图失败：%s', exc)
             self._say(job, '这次没拍成（光线不太对），次数没扣，再试一次吧～')
             return False
+        if self._closed:
+            return False
         path = self._save_jpeg(result.png)
         text = (SEND_AT % job['uid'] + ' ' if msg.is_group else '') + SEND_IMAGE % escape_message_text(
             f'file:///{path.resolve()}', parameter=True)
+        if self._closed:
+            return False
         out = self.r.reply(self._with_event(msg), text)
         if not getattr(out, 'accepted', False):
             logger.warning('生图：图片发送被拒 | …%s | %s', job['uid'][-4:], getattr(out, 'error', ''))
+            self._say(job, '这张图没发出去，次数没扣，稍后再试吧～')
             return False
         self._remember(msg, plan)
         logger.info('生图完成 | 来源=%s | …%s | 阶段=%s | 立绘=%s | 分级=%s | 写词=%s | 总耗时 %.0fs（出图 %.0fs）| %s',
@@ -388,6 +460,36 @@ class ImageService:
                     '占位自拍' if trace and trace[0][1] == 'placeholder' else f'重试{len(trace) - 1}次',
                     time.time() - job['now'], result.elapsed_ms / 1000.0, plan.scene_cn)
         return True
+
+    def _make_image_request(self, job: dict, plan):
+        artist = STYLE_PRESETS.get(job.get('style')) or str(self.cfg.get('image_artist') or '').strip()
+        costume = job.get('outfit_mode')
+        model = costume.model if costume else nai.normalize_model(
+            self.cfg.get('image_gen_model', 'nai-diffusion-5-full'))
+        req = prompt_writer.assemble(plan, artist=artist or prompt_writer.DEFAULT_ARTIST,
+                                     model=model, requested_scene=job.get('request', ''),
+                                     locked_outfit=costume is not None)
+        req.model = model
+        strength = 1.0 if req.model == nai.MODEL_V45_FULL else nai.MAX_V5_REFERENCE_STRENGTH
+        if costume:
+            strength = outfit_mode.CHARACTER_STRENGTH
+        elif model == nai.MODEL_V5_FULL and job.get('mode') == 'user' and not job.get('selfie') and job.get('request'):
+            strength = V5_SCENE_CHARACTER_STRENGTH
+            if job.get('style') == '1':
+                req.sampler = 'k_euler_ancestral'
+        identity = portraits.DEFAULT_PORTRAIT if costume else plan.outfit_ref
+        refs = [{'image': portraits.load_portrait(identity), 'type': 'character', 'strength': strength}]
+        style = portraits.load_optional_reference(self.cfg.get('image_style_reference', ''))
+        if style:
+            refs.append({'image': style, 'type': 'style', 'strength': 1.0})
+        garment = costume.image if costume else portraits.load_optional_reference(
+            self.cfg.get('image_outfit_reference', ''),
+        )
+        if garment and not plan.outfit_note:
+            outfit_strength = outfit_mode.OUTFIT_STRENGTH if costume else 1.0
+            refs.append({'image': garment, 'type': 'outfit', 'strength': outfit_strength})
+        req.references = refs
+        return req
 
     def _remember(self, msg, plan) -> None:
         """让她记得刚发过这张图（下一轮聊天里能接上），只写 turns 与去重缓存，不进记忆提炼。"""

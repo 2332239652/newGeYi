@@ -18,6 +18,7 @@ from ..memory import story_ledger
 from ..memory.spaces import current_space
 from ..models import IncomingMessage
 from ..presentation.renderer import escape_message_text
+from ..runtime import sponsor_models
 from .command_registry import NOT_HANDLED
 from .command_table import COMPANION_INTRO, COMPANION_LABEL, COMPANION_MODES
 
@@ -108,6 +109,9 @@ class ExtraCommands:
 
     def _cmd_relation_admin_cmd(self, msg: IncomingMessage, verb: str, arg: str = '') -> str:
         return self._cmd_relation_admin(msg, (verb + ' ' + arg).strip())
+
+    def _cmd_personal_model(self, msg: IncomingMessage, arg: str = '') -> str:
+        return sponsor_models.command(self.r, msg, arg)
 
     def _cmd_switch_model_tombstone(self, msg: IncomingMessage, arg: str) -> str:
         # 墓碑：这指令删了，但主人多半会照着旧习惯敲一次——
@@ -282,11 +286,29 @@ class ExtraCommands:
         service = getattr(self.r, 'image_service', None)
         return None if service is None or msg.sender_is_bot else service
 
+    def _handle_image_followup(self, msg: IncomingMessage) -> bool:
+        service = self._image_service(msg)
+        receive = getattr(service, 'receive_outfit_picture', None)
+        return bool(receive and receive(msg))
+
     def _cmd_image_quota(self, msg: IncomingMessage):
         service = self._image_service(msg)
         if service is None:
             return NOT_HANDLED
         reply = service.quota_text(msg)
+        return escape_message_text(reply) if reply else ''
+
+    def _cmd_image_style(self, msg: IncomingMessage, mode: str, arg: str = ''):
+        service = self._image_service(msg)
+        if service is None:
+            return NOT_HANDLED
+        return escape_message_text(service.style_text(msg, mode, arg))
+
+    def _cmd_image_outfit(self, msg: IncomingMessage, arg: str):
+        service = self._image_service(msg)
+        if service is None:
+            return NOT_HANDLED
+        reply = service.request(msg, arg.replace('【图片】', ' ').strip(), change_outfit=True)
         return escape_message_text(reply) if reply else ''
 
     def _cmd_image_draw(self, msg: IncomingMessage, selfie: bool, arg: str):

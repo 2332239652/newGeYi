@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
+from ..context.private_history import through_current
 from ..models import IncomingMessage
 
 
@@ -65,7 +66,7 @@ def strip_current_turn(history, msg: IncomingMessage) -> tuple[dict, ...]:
     这里只从**尾部**按文本精确匹配剥掉本轮的那些行（合轮的每一句各占一行），
     剥掉的条数不超过本轮实际的消息数，因此不会误删上一轮真正重复过的同一句话。
     """
-    rows = [dict(turn) for turn in (history or ()) if isinstance(turn, dict)]
+    rows = through_current([dict(turn) for turn in (history or ()) if isinstance(turn, dict)], msg)
     if not rows:
         return ()
     coalesced = tuple(getattr(msg, 'coalesced_messages', ()) or ())
@@ -175,14 +176,31 @@ class PrivateTurnCoordinator:
             elapsed = time.monotonic() - state.first_at
             max_wait = max(delay, min(8.0, float(self.runtime.config.get('private_companion_max_wait_seconds', 5.0) or 5.0)))
             wait = min(delay, max(0.05, max_wait - elapsed))
-            timer = threading.Timer(wait, self._flush, args=(key, state))
+            timer = threading.Timer(wait, self._on_timer, args=(key, state, len(state.messages)))
             timer.daemon = True
             state.timer = timer
             timer.start()
 
-    def _flush(self, key: str, expected: _PendingTurn) -> None:
+    def _on_timer(self, key: str, state: _PendingTurn, count: int) -> None:
+        try:
+            self._flush(key, state, count)
+        finally:
+            # 每次计时都使用新线程；只关闭该线程自己的 SQLite 连接。
+            self.runtime.store.close()
+
+    def clear_session(self, session_key: str) -> None:
+        """清空上下文时取消仍在等续句的回合，不影响其他会话。"""
+        with self._lock:
+            state = self._pending.pop(session_key, None)
+            if state is not None and state.timer is not None:
+                state.timer.cancel()
+
+    def _flush(self, key: str, expected: _PendingTurn, count: int | None = None) -> None:
         with self._lock:
             if self._closed or self._pending.get(key) is not expected:
+                return
+            # cancel 无法阻止已进入回调、正等待这把锁的旧定时器。
+            if count is not None and count != len(expected.messages):
                 return
             self._pending.pop(key, None)
             messages = list(expected.messages)

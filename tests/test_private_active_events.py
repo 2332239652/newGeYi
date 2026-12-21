@@ -31,7 +31,7 @@ from newGeYi.storage.database import SQLiteStore  # noqa: E402
 HOUR = 3600.0
 DAY = 86400.0
 UID = '1000000002'
-BOT = '9857f8fabcf9aba3ca4eb5f83cc3b727'
+BOT = '53da3460cc454e12667452872284f47d'
 SESSION = f'{BOT}:qq:onebot:private:-:{UID}'
 # 本地时间 2026-05-06 中午 12 点：避开安静时段（23:00–08:00），判定与机器时区无关
 NOON = time.mktime((2026, 5, 6, 12, 0, 0, 0, 0, -1))
