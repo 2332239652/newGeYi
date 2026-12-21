@@ -305,4 +305,6 @@ python -m newGeYi.tools.simulate_affection
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。
+本项目维护者有权授权的原创部分采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)。除第 2 条列明的 Anthropic 等排除方外，其他使用者可按条款商用、修改和再分发。再分发时须保留版权、许可声明和第 2 条限制。
+
+第三方内容沿用各自的授权。此前按 MIT 发布的版本保留原授权。
