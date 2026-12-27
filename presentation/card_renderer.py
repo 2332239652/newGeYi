@@ -1,5 +1,5 @@
 # -*- encoding: utf-8 -*-
-"""卡片渲染：把 `cards.Card` 画成 PNG（风格「圣典」：象牙白底 + 黑金标题带 + 金线卡片）。
+"""卡片渲染：把 `cards.Card` 画成 PNG（极繁风彩虹纸卡）。
 
 只依赖 Pillow 和 Windows 自带字体；两者缺任何一个都抛 `CardUnavailable`，调用方据此退回文字。
 
@@ -17,35 +17,24 @@ import re
 import threading
 from functools import lru_cache
 
+from . import pop_art as art
 from .cards import Card, Entry, Section
 
 W = 720
-MARGIN = 22
 MAX_PAGE_H = 1500          # 单页最高像素；超过就分页
 MAX_PAGES = 4              # 最多出几页，再多的内容让用户要文字版
-HEAD_H = 100
+HEAD_H = 208
 
 FONT_DIRS = (os.environ.get('GEYI_FONT_DIR', ''), 'C:/Windows/Fonts/', '/usr/share/fonts/')
 FONT_BODY = ('msyh.ttc', 'msjh.ttc', 'simhei.ttf')
 FONT_BOLD = ('msyhbd.ttc', 'msjhbd.ttc', 'simhei.ttf')
-FONT_TITLE = ('simkai.ttf', 'msyhbd.ttc', 'simhei.ttf')
+FONT_TITLE = FONT_BOLD
 FONT_SYMBOL = ('seguisym.ttf',)
 FONT_EMOJI = ('seguiemj.ttf',)
 
-# 配色：圣典（象牙白 + 黑金）
-BG = (250, 247, 240)
-TEXT = (28, 26, 28)
-MUTED = (122, 114, 100)
-GOLD = (176, 138, 58)
-OK = (46, 116, 88)
-BAD = (150, 40, 52)
-CARD_FILL = (255, 253, 248)
-CARD_BORDER = (214, 190, 130)
-DIVIDER = (232, 220, 190)
-HEAD_FILL = (26, 24, 28)
-HEAD_TEXT = (244, 232, 200)
-HEAD_SUB = (190, 170, 120)
-TONE_COLOR = {'': TEXT, 'ok': OK, 'bad': BAD, 'warn': GOLD, 'muted': MUTED}
+TEXT = art.INK
+MUTED = art.SOFT
+TONE_COLOR = {'': TEXT, 'ok': '#00635E', 'bad': '#AF193B', 'warn': '#894900', 'muted': MUTED}
 
 _lock = threading.Lock()
 _TOKEN = re.compile(r'[A-Za-z0-9_.%:/+#@$-]+|\s+|.', re.S)
@@ -191,80 +180,146 @@ def _draw_text(d, xy, text: str, size: int, fill, kind: str = 'body') -> float:
 
 
 # ---------------------------------------------------------------- 各块的高度与绘制
-ROW_H = 34
-ENTRY_H = 34
-LINE_H = 26
-BODY_W = W - 2 * MARGIN - 36         # 卡片内可用宽度
+X = 54
+END = W - X
+BODY_W = END - X
+LINE_H = 25
 
 
-def _kv_lines(ctx: _Ctx, row) -> list[str]:
-    return ctx.wrap(row.value, 14, W - 2 * MARGIN - 200 - 18, 'bold')
+def _label(d, xy, text, size=17, ink=TEXT, kind='body'):
+    if d is not None:
+        _draw_text(d, xy, text, size, ink, kind)
 
 
 def _entry_tabular(entry: Entry) -> bool:
-    """单行表格式（渠道、名单）：有副标题/小字/标签/行尾说明之一，且没有正文。"""
     return bool(entry.subtitle or entry.meta or entry.badges or entry.aside) and not entry.body
 
 
-def _entry_lines(ctx: _Ctx, entry: Entry) -> list[str]:
-    left = 58 if entry.left else 40
-    size = 12 if entry.title else 13
-    return ctx.wrap(entry.body, size, W - MARGIN - 18 - left) if entry.body else []
+def _table(d, ctx, y, entry):
+    left = X + (36 if entry.left else 0)
+    if entry.left:
+        _label(d, (X, y + 6), entry.left, 16, MUTED, 'bold')
+    right = END
+    for label, tone in reversed(entry.badges):
+        width = int(ctx.width(label, 14, 'bold')) + 20
+        if d:
+            art.sticker(d, (right - width, y + 4, right, y + 32),
+                        {'ok': art.CYAN, 'bad': art.RED, 'warn': art.YELLOW}.get(tone, art.PURPLE), shadow=0)
+        _label(d, (right - width + 10, y + 8), label, 14, TEXT, 'bold')
+        right -= width + 7
+    _label(d, (left, y + 5), ctx.fit(entry.title, 17, right - left - 10, 'bold'), 17, TEXT, 'bold')
+    detail = '  ·  '.join(v for v in (entry.subtitle, entry.meta, entry.aside) if v)
+    y += 35
+    if detail:
+        for line in ctx.wrap(detail, 15, END - left):
+            _label(d, (left, y), line, 15, TONE_COLOR.get(entry.aside_tone, MUTED))
+            y += 23
+        y += 5
+    return y
 
 
-def _entry_height(ctx: _Ctx, entry: Entry) -> int:
+def _entry(d, ctx, x, y, entry, index):
     if _entry_tabular(entry):
-        return ENTRY_H
-    if not entry.title:                                 # 纯正文条目（记忆事实）：正文色、字号稍大
-        return 12 + len(_entry_lines(ctx, entry)) * 21
-    if not entry.body:                                  # 只有标题（紧凑菜单）：行高收紧
-        return 30
-    return 26 + len(_entry_lines(ctx, entry)) * 19 + 10
+        return _table(d, ctx, y, entry)
+    left = x + (39 if entry.left else 24)
+    if entry.left:
+        _label(d, (x, y + 6), entry.left, 16, MUTED, 'bold')
+    elif d:
+        art.spark(d, x + 9, y + 19, 9, art.COLORS[index % 4], edge=TEXT)
+    if entry.title:
+        for line in ctx.wrap(entry.title, 18, END - left, 'bold'):
+            _label(d, (left, y + 6), line, 18, TEXT, 'bold')
+            y += 26
+    if entry.body:
+        for line in ctx.wrap(entry.body, 16, END - left):
+            _label(d, (left, y + 6), line, 16, MUTED if entry.title else TEXT)
+            y += 24
+    return y + 11
 
 
-def _section_body_height(ctx: _Ctx, sec: Section) -> int:
-    h = 0
-    if sec.rows:
-        h += sum(max(1, len(_kv_lines(ctx, r))) * 22 + 12 for r in sec.rows) + 8
-    if sec.entries:
-        h += sum(_entry_height(ctx, e) for e in sec.entries) + 8
-    return h
+def _compact(ctx, item):
+    return (item.title and not item.left and not item.body and not _entry_tabular(item)
+            and ctx.width(item.title, 18, 'bold') <= BODY_W // 2 - 32)
 
 
-def _section_height(ctx: _Ctx, sec: Section) -> int:
-    h = 30 if sec.title else 4
+def _section_heading(d, ctx, y, sec):
+    x = X
+    if sec.title:
+        title = ctx.fit(sec.title, 18, BODY_W - 44, 'bold')
+        width = int(ctx.width(title, 18, 'bold')) + 40
+        if d:
+            art.sticker(d, (x, y, x + width, y + 36))
+        _label(d, (x + 20, y + 5), title, 18, TEXT, 'bold')
+        x += width + 18
     if sec.note:
-        h += 22
-    h += _section_body_height(ctx, sec)
-    if (sec.rows or sec.entries) and (sec.lines or sec.paragraph):
-        h += 8
-    if sec.lines:
-        h += len(sec.lines) * LINE_H + 4
+        if ctx.width(sec.note, 15) > END - x:
+            y += 40 if sec.title else 0
+            x = X
+        for line in ctx.wrap(sec.note, 15, END - x):
+            _label(d, (x, y + 8), line, 15, MUTED)
+            y += 23
+        y -= 23
+    elif d and sec.title and END - x > 50:
+        d.line((x, y + 19, END - 12, y + 19), '#D8D5E6', 2)
+        art.spark(d, END - 6, y + 19, 6, art.PURPLE)
+    return y + (44 if sec.title or sec.note else 0)
+
+
+def _draw_section(d, ctx, y, sec):
+    """测量、分页、绘图走同一套排版。紧凑菜单按从左到右、从上到下成对排版。"""
+    y = _section_heading(d, ctx, y, sec)
+    for i, row in enumerate(sec.rows):
+        if d and i % 2 == 0:
+            d.rounded_rectangle((X - 6, y, END + 6, y + _row_cost(ctx, row)), 8, '#F4F1FF')
+        for j, line in enumerate(ctx.wrap(row.label, 16, 174)):
+            _label(d, (X + 5, y + 8 + j * 24), line, 16, MUTED)
+        for j, line in enumerate(ctx.wrap(row.value, 17, END - 250, 'bold')):
+            _label(d, (242, y + 7 + j * 24), line, 17, TONE_COLOR.get(row.tone, TEXT), 'bold')
+        y += _row_cost(ctx, row)
+    i = 0
+    while i < len(sec.entries):
+        item = sec.entries[i]
+        if i and d:
+            d.line((X, y, END, y), '#EAE7F2')
+        next_y = _entry(d, ctx, X, y, item, i)
+        i += 1
+        if i < len(sec.entries) and _compact(ctx, item) and _compact(ctx, sec.entries[i]):
+            _entry(d, ctx, W // 2, y, sec.entries[i], i)
+            i += 1
+        y = next_y
+    for line in sec.lines:
+        for part in ctx.wrap(line, 16, BODY_W):
+            _label(d, (X, y + 4), part, 16)
+            y += LINE_H
     if sec.paragraph:
-        h += len(ctx.wrap(sec.paragraph, 13, W - 2 * MARGIN - 8)) * 22 + 6
-    return h + 14
+        for line in ctx.wrap(sec.paragraph, 16, BODY_W):
+            _label(d, (X, y + 5), line, 16)
+            y += LINE_H
+    return y + 17
 
 
-def _row_cost(ctx: _Ctx, row) -> int:
-    return max(1, len(_kv_lines(ctx, row))) * 22 + 12
+def _row_cost(ctx, row):
+    return 16 + 24 * max(len(ctx.wrap(row.label, 16, 174)), len(ctx.wrap(row.value, 17, END - 250, 'bold')))
 
 
-def _split_section(ctx: _Ctx, sec: Section, room: int) -> tuple[Section, Section | None]:
-    """把放不下的分区拆成「放得下的前半」和「续」。只在条目/键值行/文字行之间拆，保证前半至少放一项。"""
+def _section_height(ctx, sec):
+    return _draw_section(None, ctx, 0, sec)
+
+
+def _split_section(ctx, sec, room):
     head = Section(title=sec.title, note=sec.note)
-    rest = Section(title=(sec.title + '（续）') if sec.title else '')
-    used = (30 if sec.title else 4) + (22 if sec.note else 0) + 14
+    rest = Section(title=(sec.title.removesuffix('（续）') + '（续）') if sec.title else '')
     overflow = False
-    for attr, cost in (('rows', lambda r: _row_cost(ctx, r)), ('entries', lambda e: _entry_height(ctx, e)),
-                       ('lines', lambda _line: LINE_H)):
+    for attr in ('rows', 'entries', 'lines'):
         for item in getattr(sec, attr):
-            placed_any = bool(head.rows or head.entries or head.lines)
-            if overflow or (placed_any and used + cost(item) > room):
-                overflow = True
-                getattr(rest, attr).append(item)
-            else:
+            if not overflow:
+                placed = bool(head.rows or head.entries or head.lines)
                 getattr(head, attr).append(item)
-                used += cost(item)
+                if not placed or _section_height(ctx, head) <= room:
+                    continue
+                getattr(head, attr).pop()
+                overflow = True
+            getattr(rest, attr).append(item)
     if overflow:
         rest.paragraph = sec.paragraph
         return head, rest
@@ -273,7 +328,7 @@ def _split_section(ctx: _Ctx, sec: Section, room: int) -> tuple[Section, Section
 
 
 def _paginate(ctx: _Ctx, card: Card) -> list[list[Section]]:
-    room_total = MAX_PAGE_H - HEAD_H - 70
+    room_total = MAX_PAGE_H - HEAD_H - 134
     pages: list[list[Section]] = []
     cur: list[Section] = []
     used = 0
@@ -302,116 +357,50 @@ def _paginate(ctx: _Ctx, card: Card) -> list[list[Section]]:
     return pages
 
 
-def _card_box(d, box):
-    d.rounded_rectangle(box, radius=4, fill=CARD_FILL, outline=CARD_BORDER)
-
-
-def _pill(d, ctx: _Ctx, x: int, y: int, label: str, tone: str) -> int:
-    color = TONE_COLOR.get(tone, TEXT) if tone else GOLD
-    width = int(ctx.width(label, 12, 'bold')) + 18
-    soft = tuple(int(c * 0.18 + b * 0.82) for c, b in zip(color, CARD_FILL, strict=True))
-    d.rounded_rectangle([x, y, x + width, y + 22], radius=11, fill=soft)
-    _draw_text(d, (x + 9, y + 3), label, 12, color, 'bold')
-    return width
-
-
-def _draw_section(d, ctx: _Ctx, y: int, sec: Section) -> int:
-    if sec.title:
-        _draw_text(d, (28, y), sec.title, 15, GOLD, 'title')
-        d.rectangle([28, y + 26, 28 + int(ctx.width(sec.title, 15, 'title')) + 6, y + 27], fill=GOLD)
-        y += 30
-    else:
-        y += 4
-    if sec.note:
-        _draw_text(d, (30, y - 2), ctx.fit(sec.note, 12, W - 60), 12, MUTED)
-        y += 22
-    if sec.rows:
-        h = sum(max(1, len(_kv_lines(ctx, r))) * 22 + 12 for r in sec.rows) + 8
-        _card_box(d, [MARGIN, y, W - MARGIN, y + h])
-        yy = y + 4
-        for i, row in enumerate(sec.rows):
-            lines = _kv_lines(ctx, row)
-            if i:
-                d.line([34, yy, W - 34, yy], fill=DIVIDER)
-            _draw_text(d, (36, yy + 8), row.label, 14, MUTED)
-            for j, line in enumerate(lines):
-                _draw_text(d, (200, yy + 8 + j * 22), line, 14, TONE_COLOR.get(row.tone, TEXT), 'bold')
-            yy += max(1, len(lines)) * 22 + 12
-        y += h
-    if sec.entries:
-        h = sum(_entry_height(ctx, e) for e in sec.entries) + 8
-        _card_box(d, [MARGIN, y, W - MARGIN, y + h])
-        yy = y + 4
-        for i, entry in enumerate(sec.entries):
-            if i:
-                d.line([34, yy, W - 34, yy], fill=DIVIDER)
-            yy = _draw_entry(d, ctx, yy, entry)
-        y += h
-    if (sec.rows or sec.entries) and (sec.lines or sec.paragraph):
-        y += 8
-    for line in sec.lines:
-        _draw_text(d, (30, y), ctx.fit(line, 13, W - 60), 13, TEXT)
-        y += LINE_H
-    if sec.lines:
-        y += 4
-    if sec.paragraph:
-        for line in ctx.wrap(sec.paragraph, 13, W - 2 * MARGIN - 8):
-            _draw_text(d, (30, y), line, 13, TEXT)
-            y += 22
-        y += 6
-    return y + 14
-
-
-def _draw_entry(d, ctx: _Ctx, y: int, entry: Entry) -> int:
-    left = 58 if entry.left else 40
-    if entry.left:
-        _draw_text(d, (36, y + 7), entry.left, 14, MUTED)
-    if _entry_tabular(entry):
-        columns = bool(entry.subtitle or entry.meta or entry.badges)   # 只有「名字 + 说明」时名字列放宽
-        _draw_text(d, (left, y + 6), ctx.fit(entry.title, 14, 150 if columns else 280, 'bold'), 14, TEXT, 'bold')
-        if entry.subtitle:
-            _draw_text(d, (214, y + 9), ctx.fit(entry.subtitle, 12, 165), 12, MUTED)
-        if entry.meta:
-            _draw_text(d, (388, y + 9), ctx.fit(entry.meta, 12, 60), 12, MUTED)
-        x = 456 if columns else 350
-        for label, tone in entry.badges:
-            x += _pill(d, ctx, x, y + 6, label, tone) + 6
-        if entry.aside:
-            _draw_text(d, (x + 2, y + 9), ctx.fit(entry.aside, 12, W - MARGIN - 14 - x), 12,
-                       TONE_COLOR.get(entry.aside_tone, MUTED))
-        return y + ENTRY_H
-    lines = _entry_lines(ctx, entry)
-    if not entry.title:                                 # 纯正文条目
-        for j, line in enumerate(lines):
-            _draw_text(d, (left, y + 6 + j * 21), line, 13, TEXT)
-        return y + 12 + len(lines) * 21
-    _draw_text(d, (left, y + 4), ctx.fit(entry.title, 14, W - MARGIN - 18 - left, 'bold'), 14, TEXT, 'bold')
-    for j, line in enumerate(lines):
-        _draw_text(d, (left, y + 28 + j * 19), line, 12, MUTED)
-    return y + (26 + len(lines) * 19 + 10 if lines else 30)
-
-
-def _render_page(ctx: _Ctx, card: Card, sections: list[Section], page: int, pages: int, footer: str) -> bytes:
-    body = 18 + sum(_section_height(ctx, s) for s in sections) + (34 if footer else 8)
-    img = ctx.image.new('RGB', (W, HEAD_H + body), BG)
-    d = ctx.draw_mod.Draw(img)
-    d.rectangle([0, 0, W, HEAD_H], fill=HEAD_FILL)
-    d.rectangle([0, 92, W, 94], fill=GOLD)
-    d.rectangle([0, 97, W, 98], fill=GOLD)
-    _draw_text(d, (30, 16), card.title, 30, HEAD_TEXT, 'title')
-    sub = card.subtitle
-    if sub:
-        _draw_text(d, (32, 60), ctx.fit(sub, 14, W - 160), 14, HEAD_SUB)
+def _header(img, d, ctx, card, page, pages):
+    # 贴纸、标题和副标题分开占位，翻页时页码始终在同一位置。
+    art.sticker(d, (X, 53, X + 110, 89))
+    art.spark(d, X + 20, 71, 10, TEXT)
+    _draw_text(d, (X + 37, 58), 'GEYI', 18, TEXT, 'bold')
     if pages > 1:
-        tag = '%d / %d' % (page, pages)
-        _draw_text(d, (W - 30 - ctx.width(tag, 14, 'bold'), 62), tag, 14, GOLD, 'bold')
-    y = HEAD_H + 18
+        art.sticker(d, (X + 128, 53, X + 222, 89), art.CYAN)
+        _draw_text(d, (X + 153, 59), f'{page} / {pages}', 17, TEXT, 'bold')
+    else:
+        for i, color in enumerate((art.RED, art.PURPLE, art.CYAN)):
+            art.spark(d, X + 137 + 26 * i, 71, (8, 12, 7)[i], color)
+    planet = art.comet(ctx.image, ctx.draw_mod)
+    img.paste(planet, (END - 158, 49), planet)
+    title = ctx.fit(card.title, 38, BODY_W - 165, 'title')
+    length = int(ctx.width(title, 38, 'title'))
+    d.polygon([(X, 133), (X + length + 10, 126), (X + length + 5, 143), (X, 146)], '#B3F3E8')
+    _draw_text(d, (X, 95), title, 38, TEXT, 'title')
+    if card.subtitle:
+        _draw_text(d, (X, 153), ctx.fit(card.subtitle, 17, BODY_W), 17, MUTED)
+    img.paste(art.rainbow(ctx.image, BODY_W, 4), (X, HEAD_H - 17))
+
+
+def _render_page(ctx, card, sections, page, pages, footer):
+    size = 16 if ctx.width(footer, 16, 'bold') <= BODY_W - 68 else 15
+    lines = ctx.wrap(footer, size, BODY_W - 68, 'bold') if footer else []
+    y = HEAD_H + sum(_section_height(ctx, s) for s in sections)
+    height = y + 48 + (25 * len(lines) + 24 if lines else 0)
+    img = art.sheet(ctx.image, ctx.draw_mod, W, height)
+    d = ctx.draw_mod.Draw(img)
+    _header(img, d, ctx, card, page, pages)
+    y = HEAD_H
     for sec in sections:
         y = _draw_section(d, ctx, y, sec)
-    if footer:
-        for line in ctx.wrap(footer, 12, W - 60)[:2]:
-            _draw_text(d, (30, y + 6), line, 12, GOLD if page == pages else MUTED)
-            y += 18
+    if lines:
+        width = min(BODY_W, max(int(ctx.width(line, size, 'bold')) for line in lines) + 68)
+        right = END - 3
+        bottom = y + 25 * len(lines) + 19
+        art.sticker(d, (right - width, y, right, bottom), art.CYAN, radius=22, shadow=4, border=3)
+        art.spark(d, right - width + 23, (y + bottom) // 2, 11, TEXT)
+        for i, line in enumerate(lines):
+            _draw_text(d, (right - width + 43, y + 10 + i * 25), line, size, TEXT, 'bold')
+        if right - width > X + 80:
+            for i, color in enumerate((art.RED, art.PURPLE, art.YELLOW)):
+                art.spark(d, X + 10 + i * 23, (y + bottom) // 2, (7, 11, 7)[i], color, edge=TEXT)
     buf = io.BytesIO()
     img.save(buf, format='PNG', compress_level=3)
     return buf.getvalue()

@@ -74,23 +74,23 @@ MAIN: tuple[Command, ...] = (
       detail='发「歌伊帮助 名字」看详细说明，名字可以是指令（如「歌伊帮助 忘了我」）也可以是玩法（如「歌伊帮助 陪聊模式」'
              '「歌伊帮助 旁白」）。\n菜单：歌伊菜单（大家都能用的）、歌伊私聊菜单（私聊里的玩法）。'),
 
-    C('memory.view', '我的记忆|查看记忆|歌伊看我', '_card_memory', card=True, section='对话', menu='main',
+    C('memory.view', '我的记忆|查看记忆|歌伊看我', '_card_memory', card=True, section='个人记忆', menu='main',
       usage='我的记忆 / 查看记忆', summary='看我记住了你的哪些事（带序号，可以删）'),
-    C('memory.delete', '删除记忆', '_cmd_delete_memory', args=ID, section='对话', menu='main',
+    C('memory.delete', '删除记忆', '_cmd_delete_memory', args=ID, section='个人记忆', menu='main',
       usage='删除记忆 <序号>', summary='删掉我记住的某几条，序号用空格隔开，如「删除记忆 1 2 14」（序号在「我的记忆」里看）'),
-    C('memory.forget', '忘了我', '_cmd_forget_me', bind=(False,), section='对话', menu='main',
+    C('memory.forget', '忘了我', '_cmd_forget_me', bind=(False,), section='个人记忆', menu='main',
       summary='让我忘掉关于你的记忆（要再确认一次）',
-      detail='发「忘了我」后我会先问一遍，60 秒内回复「确认忘了我」才真的忘；不确认就什么都不会发生。'),
+      detail='先看清清除范围。私聊确认后会一并删除本会话的剧情存档。只想清理最近对话，可发「清空上下文」。'),
     C('memory.forget_confirm', '确认忘了我|确认忘记我', '_cmd_forget_me', bind=(True,),
       summary='确认忘掉你（配合「忘了我」）'),
     C('memory.remember', '记住', '_cmd_remember', args=FREE, legacy=True,
       summary='【已废除】显式「记住」会带来提示词注入风险，现在正常聊天我会自己记住；发它只会得到一句说明'),
 
     C('play.menu.sketch', '猜画菜单|你画我猜菜单|我画你猜菜单|歌伊猜画菜单|猜画帮助', '_card_play_menu', bind=('play.sketch',), card=True,
-      section='一起玩', menu='main', summary='两分钟抢答，谁先猜中就把谁的名字写在揭晓图上',
+      summary='两分钟抢答，谁先猜中就把谁的名字写在揭晓图上',
       detail='直接发答案就能参与。「单车」和「自行车」都算对，也能猜表情。\n动图不方便看？发「猜画 文字」开一题文字谜语。'),
     C('play.sketch', '猜画|我画你猜|你画我猜|歌伊猜画|歌伊画我猜', '_cmd_sketch', bind=('start',), card=True,
-      section='一起玩', menu='main', summary='发起一题，看笔迹猜东西。右上角是答案的字数。',
+      summary='发起一题，看笔迹猜东西。右上角是答案的字数。',
       detail='发「猜画」，看笔迹动起来。两分钟内直接发答案，谁都能猜。发「提示」换个画法，发「揭晓」看三张对照图，结束后可发「再来一题」。\n笔迹改编自 Google Quick, Draw! 数据集（CC BY 4.0）。'),
     C('play.sketch.hint', '猜画提示|提示|换个画法|再画一遍', '_cmd_sketch', bind=('hint',), card=True,
       usage='提示 / 猜画提示', summary='同一题换个画法，再给一句线索。每题能换两次。'),
@@ -99,10 +99,10 @@ MAIN: tuple[Command, ...] = (
     C('play.sketch.next', '再来一题', '_cmd_sketch', bind=('next',), card=True,
       summary='猜中或揭晓后接着玩。超时了就重新发「猜画」。'),
     C('play.menu.pick', '帮我选菜单|弹珠菜单|弹珠帮选菜单|弹珠帮我选菜单|歌伊帮我选菜单|帮我选帮助', '_card_play_menu', bind=('play.pick',), card=True,
-      section='一起玩', menu='main', summary='每个选项一颗球，先冲线的赢',
+      summary='每个选项一颗球，先冲线的赢',
       detail='给我 2 到 5 个不同选项，每项最多 8 个字。\n用空格、顿号或「还是」分开。每次发起都会重跑。\n只想看结果？发「帮我选 火锅 烤肉 文字」。'),
     C('play.pick', '帮我选|歌伊帮我选|弹珠帮选', '_cmd_pick', args=OPTIONAL, card=True, accepts_reply=True,
-      section='一起玩', menu='main', usage='帮我选 火锅 烤肉 寿司', summary='直接列出选项，看颜色和号码，动图最后公布结果。',
+      usage='帮我选 火锅 烤肉 寿司', summary='直接列出选项，看颜色和号码，动图最后公布结果。',
       detail='群友问「今晚吃火锅还是烤肉？」时，长按这条消息点回复，发「帮我选」就行。'),
 
     C('episode.events', '共同经历', '_card_episodes', card=True, bind=('event',), section='共同记忆', menu='main',
@@ -133,10 +133,10 @@ MAIN: tuple[Command, ...] = (
              '它不建篇章、不动你正在演的剧情。开的时候每轮私聊按 1.2 倍扣额度，群里不受影响。\n'
              '发「剧情模式开」/「剧情模式关」切换（群里要群管或骰主，私聊自己说了算）。'
              '想真的开一段故事，用「沉浸模式开」。'),
-    C('story_mode.on', '剧情模式开|开启剧情模式|进入剧情模式|探索模式开|开启探索模式|故事模式开', '_cmd_story_mode_toggle',
+    C('story_mode.on', '剧情模式开|开启剧情模式|进入剧情模式|探索模式开|开启探索模式|故事模式开|背景丰富', '_cmd_story_mode_toggle',
       bind=(True,), section='世界书', menu='main', usage='剧情模式开/关', **STORY_GATE,
       summary='开 / 关剧情模式：世界书多带几条设定（群里要群管或骰主）'),
-    C('story_mode.off', '剧情模式关|关闭剧情模式|退出剧情模式|探索模式关|关闭探索模式|故事模式关', '_cmd_story_mode_toggle',
+    C('story_mode.off', '剧情模式关|关闭剧情模式|退出剧情模式|探索模式关|关闭探索模式|故事模式关|背景标准', '_cmd_story_mode_toggle',
       bind=(False,), **STORY_GATE),
 
     C('chat.personal_model', '歌伊模型', '_cmd_personal_model', args=OPTIONAL, seps=' :,',
@@ -153,6 +153,8 @@ MAIN: tuple[Command, ...] = (
     C('image.outfit', '歌伊换装', '_cmd_image_outfit', args=OPTIONAL, seps=' :,', accepts_image=True,
       section='生图', menu='main', usage='歌伊换装 [想看的画面]', summary='发送服装图给歌伊换装',
       detail='发「歌伊换装 在湖边散步」，等提示后在当前会话发送一张衣服图，也可把指令和衣服图一起发。文字只写想看的画面。'),
+    C('image.cancel', '取消自拍|取消画图|歌伊取消生图', '_cmd_image_cancel', section='生图', menu='main',
+      summary='取消你在当前会话尚未发送的生图或换装。'),
     C('image.style', '歌伊画风', '_cmd_image_style', args=ID, bind=('choose',), section='生图', menu='main',
       usage='歌伊画风 [画风编号]', summary='查看或设置自己的默认生图画风。',
       detail='例如「歌伊画风 2」设默认；不带编号查看。单次指定的画风优先。' + IMAGE_STYLE_HELP),
@@ -185,17 +187,23 @@ PRIVATE_PLAY: tuple[Command, ...] = (
       summary='让我忘掉这段对话的上下文、重新开始（长期记忆不受影响）',
       detail='清空的只是「刚才聊到哪儿了」这段短期上下文，已经保存的长期记忆不受影响。群里只有群管或骰主能用。'),
 
-    C('story.chapters', '剧情篇章|我的剧情|篇章列表', '_cmd_story_chapters', section='篇章', menu='private',
-      summary='看你的剧情篇章列表（篇章＝一段单独记忆的剧情）',
+    C('story.where', '共演状态|我的状态|现在什么模式', '_cmd_play_status', section='篇章', menu='private',
+      summary='查看当前存档、背景、陪聊和资料范围。发「回日常」暂停共演', **IMMERSION),
+    C('story.new', '新建剧情|开始共演', '_cmd_story_open_by', args=OPTIONAL, bind=(False,), section='篇章', menu='private',
+      usage='新建剧情 <名称>', summary='开始共演并填写设定卡，也可发「开始共演 名称」', **STORY_GATE),
+    C('story.chapters', '剧情篇章|我的剧情|篇章列表|看存档|存档列表', '_cmd_story_chapters', section='篇章', menu='private',
+      summary='查看存档和编号，也可发「看存档」',
       detail='篇章＝一段单独记忆的剧情，由沉浸模式管理。在里面经历的事、做的约定都只记在这个篇章里，不会混进日常记忆。\n'
              '离开沉浸时（沉浸模式关、换篇章）会留下一份「小结」，用「剧情回顾」看；日常聊天里我把它当故事，不当现实。\n'
              '· 剧情篇章：看列表（带【沉浸】的是设定卡还在的篇章，【归档·待续接】是早先的普通篇章）\n'
              '· 沉浸模式开 <名称>：新开一篇并写设定卡\n· 续接剧情 <编号>：回到某篇（早先的普通篇章选中后续接就升成沉浸）\n'
              '· 重开剧情 <名称> / 剧情回顾 [编号] / 删除回顾 <编号>'),
-    C('story.new', '新建剧情', '_cmd_story_open_by', args=OPTIONAL, bind=(False,), section='篇章', menu='private',
-      usage='新建剧情 <名称>', summary='开一个新的剧情篇章（等同进入沉浸，随后写设定卡）', **STORY_GATE),
-    C('story.resume', '续接剧情', '_cmd_story_open_by', args=OPTIONAL, bind=(True,), section='篇章', menu='private',
-      usage='续接剧情 <编号>', summary='接着演之前的某个篇章（编号在「剧情篇章」里看）', **STORY_GATE),
+    C('story.resume', '续接剧情|继续存档', '_cmd_story_open_by', args=ID, bind=(True,), section='篇章', menu='private',
+      usage='续接剧情 <编号>', summary='按编号继续，也可发「继续存档 1」', **STORY_GATE),
+    C('story.progress', '剧情进度', '_cmd_play_progress', args=OPTIONAL, section='篇章', menu='private',
+      summary='记录物品、去向、待办，如「剧情进度 物品 黄铜钥匙」', **IMMERSION),
+    C('story.fork', '剧情分支|从这里分支', '_cmd_play_branch', args=OPTIONAL, section='篇章', menu='private',
+      summary='复制当前设定、进度、近期片段开新分支，原档保留', **IMMERSION),
     C('story.reopen', '重开剧情', '_cmd_story_open_by', args=OPTIONAL, bind=(False,), section='篇章', menu='private',
       usage='重开剧情 <名称>', summary='用同一个名字另开一篇新故事（原来那篇原样留着）', **STORY_GATE),
     C('story.recap', '剧情回顾|故事回顾', '_cmd_story_recap', args=OPTIONAL, section='篇章', menu='private',
@@ -205,14 +213,14 @@ PRIVATE_PLAY: tuple[Command, ...] = (
 
     C('immersion.on', '沉浸模式开|开启沉浸模式|进入沉浸模式|沉浸开', '_cmd_immersion_entry', args=OPTIONAL, bind=('on',),
       section='沉浸', menu='private', usage='沉浸模式开/关', **IMMERSION,
-      summary='你扮演自设的角色，和我共演一段故事（仅私聊）',
+      summary='开新篇或暂停共演。发「回日常」保留存档',
       detail='沉浸模式：你给自己一个设定（冒险家、猎人……），作为一个真正和我见面、同行、相处的人，和我共演一段故事。\n'
              '开启后会新开一个「沉浸篇章」并挂上设定卡，和日常聊天分开记忆；篇章里我按「共演」说话，亲密程度仍然看真实的好感阶段，'
-             '互动按折算计入好感，不会因为演戏而乱涨。故事演得太长（40 条回复或过了两天）我会提醒你歇一歇。\n'
+             '共演是否计入好感，可发「沉浸状态」查看。故事演得太长（40 条回复或过了两天）我会提醒你歇一歇。\n'
              '· 沉浸模式开 [名称]：开始\n· 设定角色 / 设定场景 / 设定关系 / 设定约定（开场约定） 内容：写你的设定卡\n'
              '· 沉浸状态：看设定卡\n· 沉浸模式关：暂停回日常，篇章保留，随时「续接剧情」回来\n'
              '想让故事有人主持，可以配合「旁白」。'),
-    C('immersion.off', '沉浸模式关|关闭沉浸模式|退出沉浸模式|沉浸关', '_cmd_immersion_entry', args=OPTIONAL,
+    C('immersion.off', '沉浸模式关|关闭沉浸模式|退出沉浸模式|沉浸关|回日常|返回日常|暂停共演|结束剧情|退出剧情', '_cmd_immersion_entry', args=OPTIONAL,
       bind=('off',), **IMMERSION, summary='暂停沉浸、回到日常聊天，篇章保留'),
     C('immersion.status', '沉浸状态|沉浸模式|沉浸设定|沉浸模式状态', '_cmd_immersion_entry', bind=('status',),
       section='沉浸', menu='private', **IMMERSION, summary='看你的设定卡和好感结算说明'),

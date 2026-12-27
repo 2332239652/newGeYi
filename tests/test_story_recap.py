@@ -164,7 +164,8 @@ class ExitHookTest(_Base):
         self.turn('user', '继续聊', space)
         pause_story(self.store, self.key)
         recap = rc.get_recap(self.store, self.key, space)
-        self.assertEqual(recap['status'], 'ready')                            # 没有被保底版降级覆盖
+        # 旧小结没有被保底版降级覆盖；新说的一句还没进摘要，所以先标“整理中”等后台增量完成
+        self.assertEqual(recap['status'], 'partial')
         self.assertEqual(recap['summary'], GOOD)
 
 

@@ -50,7 +50,7 @@ class OutfitCommandTest(unittest.TestCase):
         self.assertEqual([1.5, 4.0], generated['director_reference_strength_values'])
         self.assertEqual([0.0, 0.0], generated['director_reference_secondary_strength_values'])
         self.assertNotIn('prefer_same_outfit', generated)
-        llm, kind = self.runtime.gateway.requests[0]
+        llm, kind = self.runtime.gateway.requests[1]
         self.assertEqual('image_prompt', kind)
         self.assertIn('【本次是用户明确要求的服装替换】', llm.messages[0]['content'])
         self.assertIn('在湖边散步', llm.messages[-1]['content'])
@@ -61,7 +61,7 @@ class OutfitCommandTest(unittest.TestCase):
         self.send('歌伊换装', with_image=True)
         req, = self.client.requests
         self.assertEqual(nai.MODEL_V5_CURATED, req.model)
-        llm, _ = self.runtime.gateway.requests[0]
+        llm, _ = self.runtime.gateway.requests[1]
         self.assertIn('完整全身', llm.messages[-1]['content'])
 
     def test_unavailable_model_and_bad_file_stay_before_quota(self):
@@ -95,7 +95,7 @@ class OutfitCommandTest(unittest.TestCase):
         conflicting['prompt'] += ', blue dress'
         self.runtime.gateway.replies = [json.dumps(conflicting), GOOD_PLAN]
         self.assertIn('有冲突的衣着要求', self.send('歌伊换装 在湖边散步', with_image=True))
-        self.assertEqual(1, len(self.runtime.gateway.requests))
+        self.assertEqual(2, len(self.runtime.gateway.requests))
         self.assertEqual([], self.client.requests)
         self.assertEqual([], self.runtime.tracked)
         self.assertEqual(0, quota.used_this_week(self.runtime.store, UID, NOW))
@@ -110,5 +110,5 @@ class OutfitCommandTest(unittest.TestCase):
         req, = self.client.requests
         self.assertEqual(['character'], [r['type'] for r in req.references])
         self.assertIn('blue apron', req.prompt)
-        llm, _ = self.runtime.gateway.requests[0]
+        llm, _ = self.runtime.gateway.requests[1]
         self.assertNotIn('【本次是显式换装】', llm.messages[0]['content'])

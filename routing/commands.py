@@ -11,8 +11,8 @@ import time
 
 from .. import config as plugin_config
 from ..context import aliases, scene
+from ..memory import chapter_files, story_recap
 from ..memory import immersion as immersion_mod
-from ..memory import story_recap
 from ..memory.exporter import export_memory
 from ..memory.repository import SHARE_OVERRIDE_PREFIX
 from ..memory.spaces import (
@@ -678,7 +678,8 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands,
         last_req = self._pending_forget.get(confirm_key, 0.0)
 
         # 处于二次确认状态：发了“确认忘了我”或 60s 内连发两次“忘了我”
-        if force_confirm or (now - last_req <= self.FORGET_CONFIRM_WINDOW):
+        if (last_req and 0 <= now - last_req <= self.FORGET_CONFIRM_WINDOW) or (
+                force_confirm and (msg.is_group or not self.r.store.get_setting('memory.stories:' + session_key))):
             self._pending_forget.pop(confirm_key, None)
             return self._execute_forget_me(msg)
 
@@ -686,7 +687,8 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands,
         self._pending_forget[confirm_key] = now
         return (
             '⚠️ 【重要确认】确定要让我彻底忘记你吗？\n'
-            '这将会彻底清空关于你的：\n'
+            '当前会话的相关原话、临时上下文及个人资料将清除。私聊还会删除本会话全部剧情存档。\n'
+            '其他会话的独立记录及平台已送达消息仍会保留。\n'
             '  · 记住的全部爱好与习惯（含跨群偏好）\n'
             '  · 自定义称呼（改回 QQ 昵称）\n'
             '  · 私聊好感度与关系阶段（全部重置为陌生）\n\n'
@@ -695,15 +697,14 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands,
         )
 
     def _execute_forget_me(self, msg: IncomingMessage) -> str:
-        # 连**全局范围**的事实一起清（跨群偏好存在 session_key='global' 里），
-        # 否则换个群她还记得你（2026-11-03 审查发现）。
         count = self.r.memory.clear_user(msg)
+        self._discard_context(msg.session.as_text())
         relationship = getattr(self.r, 'relationship', None)
         if relationship is not None:
             relationship.forget(msg.sender_id)        # 关系数据和流水一起清
         had_alias = aliases.get(self.r.store, msg.sender_id)
         aliases.set_alias(self.r.store, msg.sender_id, None)   # 称呼也是个人数据，一起清
-        text = (f'✅ 已彻底重置关于你的全部档案：\n'
+        text = (f'✅ 本会话已彻底重置关于你的全部档案及共享偏好：\n'
                 f'  · 忘记了关于你的 {count} 条记忆（含跨群偏好）\n'
                 f'  · 私聊好感度与关系阶段已重置为「陌生」')
         if had_alias:
@@ -891,7 +892,9 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands,
         """剧情模式只是一个开关：多注入几条世界书，不建篇章、不暂停、不碰设定卡。"""
         set_exploration(self.r.store, msg.session.as_text(), enabled)
         if not enabled:
-            return '剧情模式已关闭，世界书恢复日常注入上限。'
+            playing = current_space(self.r.store, msg.session.as_text()) != 'chat'
+            tip = '仍在共演中，发「回日常」暂停。' if playing else ''
+            return '剧情模式已关闭，世界书恢复日常注入上限。' + tip
         text = '剧情模式已开启，世界书可载入更多相关条目。'
         if not msg.is_group:
             text += '\n每轮私聊扣 1.2 份额度。'
@@ -992,11 +995,13 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands,
         session_key = msg.session.as_text()
         store = self.r.store
         with store.transaction():
-            if immersion_mod.get_card(store, session_key, current_space(store, session_key)) is None:
+            if current_space(store, session_key) == 'chat':
                 return '现在不在沉浸剧情里。'
             pause_story(store, session_key)
+            rich = exploration_enabled(store, session_key)
+            lore = '背景丰富，每轮 1.2 份。发「背景标准」切换。' if rich else '背景标准。'
         return ('✅ 已回到日常聊天，这段沉浸剧情先放着，发「续接剧情」可以接着演。\n'
-                '这段故事我会记在心里，之后聊天也能想起来（发「剧情回顾」可以看我记下了什么）。')
+                '这段故事我会记在心里，之后聊天也能想起来（发「剧情回顾」可以看我记下了什么）。' + lore)
 
     def _cmd_immersion_status(self, msg: IncomingMessage) -> str:
         session_key = msg.session.as_text()
@@ -1012,7 +1017,7 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands,
             name = immersion_mod.FIELDS[key][0]
             lines.append(f'· {name}：{self._plain_command_text(fields[key]) if key in fields else "（未设定）"}')
         cfg = self.r.config
-        if cfg.get('immersion_affection_enabled', True):
+        if cfg.get('immersion_affection_enabled', False):
             scale = float(cfg.get('immersion_affection_scale', 0.5) or 0)
             lines.append(f'· 好感：剧情里的互动也会累积好感（折算为日常的 {scale:g} 倍）；亲昵程度仍按你们现在的关系来。')
         else:
@@ -1046,6 +1051,7 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands,
         """清一个会话的探索开关（新键写死空值防止推导又开、旧键一并清）；无卡旧篇章顺手归位并返回 True。"""
         self.r.store.set_setting('story_mode:' + skey, '')
         self.r.store.set_setting(EXPLORATION_PREFIX + skey, '')
+        chapter_files.reset_lore(self.r.store, skey)
         space = current_space(self.r.store, skey)
         if space.startswith('story:') and immersion_mod.get_card(self.r.store, skey, space) is None:
             pause_story(self.r.store, skey)
@@ -1059,6 +1065,7 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands,
                     for key, val in self.r.store.settings_with_prefix(p) if str(val or '') in truthy}
         sessions |= {key[len(SPACE_PREFIX):] for key, val in
                      self.r.store.settings_with_prefix(SPACE_PREFIX) if str(val or '').startswith('story:')}
+        sessions.update(chapter_files.rich_sessions(self.r.store))
         if not only_uid:
             return sessions
         return {s for s in sessions if ':private:' in s and s.rsplit(':', 1)[-1] == only_uid}
@@ -1133,15 +1140,7 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands,
     def _cmd_reset_context(self, msg: IncomingMessage) -> str:
         key = msg.session.as_text()
         scene.clear_context(self.r.store, key)
-        live = getattr(self.r, 'live_context', None)
-        if live is not None and hasattr(live, 'clear_session'):
-            live.clear_session(key)
-        images = getattr(self.r, 'images', None)
-        if images is not None and hasattr(images, 'clear_session'):
-            images.clear_session(key)
-        turns = getattr(self.r, 'private_turns', None)
-        if turns is not None and hasattr(turns, 'clear_session'):
-            turns.clear_session(key)
+        self._discard_context(key)
         return '✅ 已清空当前会话上下文（不影响已保存的长期记忆）'
 
     @plugin_config.config_locked

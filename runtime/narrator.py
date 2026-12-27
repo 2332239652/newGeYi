@@ -22,12 +22,16 @@ from concurrent.futures import ThreadPoolExecutor
 
 from ..memory import immersion as immersion_mod
 from ..memory import story_ledger as ledger_mod
+from ..memory import story_progress, story_quota, story_segments
 from ..memory.curator import extract_json
 from ..models import ModelRequest
 from ..presentation.renderer import audit_reply, escape_message_text
 from ..relationship.stages import MAX_STAGE, STAGE_NAMES, STAGES, audit_overstep
 
 logger = logging.getLogger('newGeYi.narrator')
+
+SUMMARY_SEGMENT_ROWS = 40
+SUMMARY_SEGMENT_CHARS = 6000
 
 AUTO_WORDS = ('继续', '推进', '自动', '接着', '下一步', '往下', '然后')
 AUTO_DIRECTION = '（玩家没有想法）请按小纸条和当前局面，自然地往前推进一步，别一次写太多。'
@@ -273,8 +277,17 @@ class NarratorService:
             logger.exception('旁白任务失败 | %s', session[-16:])
             self._say(msg, '旁白这次走神了，再发一次试试（这次不计次数）。')
 
-    def _say(self, msg, text: str) -> None:
-        self.r.reply(msg, text)
+    def _say(self, msg, text: str) -> bool:
+        try:
+            result = self.r.reply(msg, text)
+        except Exception:  # noqa: BLE001 - 发送失败按未送达处理
+            logger.exception('旁白发送异常')
+            return False
+        if result is None:
+            return True                         # reply 没有返回值的旧宿主：视为已送出
+        if hasattr(result, 'accepted'):
+            return bool(result.accepted)
+        return bool(result)
 
     def _process(self, msg, store, session: str, space: str) -> None:
         mode = getattr(msg, 'narrator_mode', '') or 'narrate'
@@ -288,46 +301,78 @@ class NarratorService:
         uid = str(msg.sender_id)
         is_master = self._is_master(msg)
         limit = self.limit()
-        if limit > 0 and not is_master and ledger_mod.quota_used(store, uid) >= limit:
-            return self._say(msg, f'今天的旁白次数用完了（每天 {limit} 次），明天再来～')
+        lease = None
+        if not is_master:
+            lease = story_quota.reserve(store, uid, limit)
+            if lease is None:
+                return self._say(msg, f'今天的旁白次数用完了（每天 {limit} 次），明天再来～')
+        try:
+            self._narrate(msg, store, session, space, mode, uid, lease)
+        finally:
+            if lease is not None and not lease.committed:
+                story_quota.refund(store, lease)
+
+    def _narrate(self, msg, store, session: str, space: str, mode: str, uid: str,
+                 lease) -> None:
+        self._catch_up(session, space)
+        if not self.r._message_space_current(msg):
+            return
         base = ledger_mod.get_ledger(store, session, space) or ledger_mod.blank_ledger()
+        baseline = story_progress.narration_token(base)
         direction = str(msg.text or '').strip()
         auto = mode == 'auto'
         working = copy.deepcopy(base)
-        base_last = (base['narrations'][-1].get('id') if base['narrations'] else None)
         if mode == 'redo':
             removed = ledger_mod.retract_last(working)
             if removed is None:
                 return self._say(msg, '没有可以重来的旁白（最近一段旁白已经撤回或太久远了）。')
             if not direction:
                 direction, auto = str(removed.get('direction') or ''), bool(removed.get('auto'))
-        self._catch_up(session, space)
         result = self._generate(msg, store, session, space, working, direction, auto)
         if not isinstance(result, dict):
             return self._say(msg, '旁白这次走神了，再发一次试试（这次不计次数）。')
+        accepted = self._deliver(msg, store, session, space, result, baseline, mode, auto, direction, lease)
+        if accepted:
+            try:
+                self._pool.submit(self._summarize_safe, session, space)
+            except RuntimeError:                    # 线程池已关闭（退出中）
+                pass
 
-        with store.transaction():
+    def _deliver(self, msg, store, session: str, space: str, result: dict, baseline: str,
+                 mode: str, auto: bool, direction: str, lease) -> bool:
+        with self._lock:
             if not self.r._message_space_current(msg):
-                return self._say(msg, '剧情已经切换了，这条旁白作废啦。')
+                self._say(msg, '剧情已经切换了，这条旁白作废啦。')
+                return False
             fresh = ledger_mod.get_ledger(store, session, space) or ledger_mod.blank_ledger()
-            if mode == 'redo':
-                removed = ledger_mod.retract_last(fresh)
-                if removed is None or removed.get('id') != base_last:
-                    return self._say(msg, '旁白状态刚刚变了，重来取消，请再发一次。')
-            scene = result['scene'] if result['scene'] is not None else fresh.get('scene')
-            plan = result['plan'] if result['plan'] is not None else fresh.get('plan', '')
-            threads = result['threads'] if result['threads'] is not None else fresh.get('threads', [])
+            if story_progress.narration_token(fresh) != baseline:
+                self._say(msg, '旁白状态刚刚变了，这条结果作废，请再发一次。')
+                return False
+            final = copy.deepcopy(fresh)
+            if mode == 'redo' and ledger_mod.retract_last(final) is None:
+                self._say(msg, '旁白状态刚刚变了，重来取消，请再发一次。')
+                return False
+            if not self._say(msg, '【旁白】' + escape_message_text(result['narration'])):
+                self._say(msg, '这条旁白被平台拒收了，这次不计次数，剧情也没有推进。请稍后再发一次。')
+                return False
+            if lease is not None:
+                lease.committed = True              # 平台已接受：从这一刻起算一次
+            scene = result['scene'] if result['scene'] is not None else final.get('scene')
+            plan = result['plan'] if result['plan'] is not None else final.get('plan', '')
+            threads = result['threads'] if result['threads'] is not None else final.get('threads', [])
             entry = {'text': result['narration'], 'direction': '' if auto else direction, 'auto': auto,
                      'at': time.time()}
-            ledger_mod.commit_narration(fresh, entry, scene, plan, threads)
-            ledger_mod.save_ledger(store, session, space, fresh)
-            if not is_master:
-                ledger_mod.quota_add(store, uid)
-        self._say(msg, '【旁白】' + escape_message_text(result['narration']))
-        try:
-            self._pool.submit(self._summarize_safe, session, space)
-        except RuntimeError:                    # 线程池已关闭（退出中）
-            pass
+            try:
+                with store.transaction():
+                    if (not self.r._message_space_current(msg)
+                            or not immersion_mod.is_immersion(store, session, space)):
+                        return False           # 已送出、照常结算，但切篇或遗忘后不恢复账本
+                    ledger_mod.commit_narration(final, entry, scene, plan, threads)
+                    ledger_mod.save_ledger(store, session, space, final)
+            except Exception:  # noqa: BLE001 - 消息已发出，不能谎称没送出去或退款
+                logger.exception('旁白已送达但账本保存失败 | %s', session[-16:])
+                self._say(msg, '旁白已经发出，但剧情记录没能保存；请稍后再发一次确认。')
+            return True
 
     def _is_master(self, msg) -> bool:
         try:
@@ -337,12 +382,13 @@ class NarratorService:
 
     # ---------- 撤回 ----------
     def _retract(self, msg, store, session: str, space: str) -> None:
-        with store.transaction():
+        with self._lock, store.transaction():
             ledger = ledger_mod.get_ledger(store, session, space)
             removed = ledger_mod.retract_last(ledger) if ledger else None
-            if removed is None:
-                return self._say(msg, '没有可以撤回的旁白。')
-            ledger_mod.save_ledger(store, session, space, ledger)
+            if removed is not None:
+                ledger_mod.save_ledger(store, session, space, ledger)
+        if removed is None:
+            return self._say(msg, '没有可以撤回的旁白。')
         preview = ' '.join(str(removed.get('text') or '').split())[:24]
         self._say(msg, f'↩️ 已撤回上一段旁白（「{escape_message_text(preview)}…」），故事摘要和旁白的计划也回到了它之前。\n'
                        '提示：已经发出的那条消息 QQ 里还在，撤回的是旁白的记录；歌伊这期间说过的话不会被改写。')
@@ -420,16 +466,26 @@ class NarratorService:
 
     # ---------- 滚动摘要 ----------
     def _catch_up(self, session: str, space: str) -> None:
-        """摘要落后太多（后台线程没跟上/重载丢了任务）时，旁白之前先补一次。"""
+        """旁白之前补齐欠的摘要；第一次没有账本也要先收下此前对话。"""
         try:
-            ledger = ledger_mod.get_ledger(self.r.store, session, space)
-            if ledger is None:
-                return
-            behind = ledger_mod.turns_in_space(self.r.store, session, space,
-                                               after_seq=int(ledger.get('covered_seq') or 0),
-                                               limit=self.CATCH_UP_TURNS + 1)
-            if len(behind) > self.CATCH_UP_TURNS:
-                self.summarize(session, space)
+            while True:
+                store = self.r.store
+                ledger = ledger_mod.get_ledger(store, session, space)
+                first = False
+                if ledger is None:
+                    if not ledger_mod.turns_in_space(store, session, space, limit=1):
+                        return
+                    with self._lock, store.transaction():
+                        ledger = ledger_mod.get_ledger(store, session, space)
+                        if ledger is None:
+                            ledger = ledger_mod.blank_ledger()
+                            ledger_mod.save_ledger(store, session, space, ledger)
+                    first = True
+                behind = ledger_mod.turns_in_space(store, session, space,
+                                                   after_seq=int(ledger.get('covered_seq') or 0),
+                                                   limit=self.CATCH_UP_TURNS + 1)
+                if (not first and len(behind) <= self.CATCH_UP_TURNS) or not self.summarize(session, space):
+                    return
         except Exception:  # noqa: BLE001
             logger.exception('旁白前补摘要失败')
 
@@ -439,11 +495,60 @@ class NarratorService:
         except Exception:  # noqa: BLE001 - 后台线程绝不能带着异常死掉
             logger.exception('剧情摘要更新失败 | %s', session[-16:])
 
-    def summarize(self, session: str, space: str) -> bool:
-        """把旧摘要 + 新旁白 + 新对话合并成新摘要；返回是否写入。
+    def _summary_rows(self, ledger: dict, turns: list[dict]) -> list[dict]:
+        """把新旁白和新对话按时间排好，供分段器续读。"""
+        ordered = []
+        for n in ledger.get('narrations') or []:
+            if int(n.get('id') or 0) > int(ledger.get('sum_nid') or 0):
+                text = ' '.join(str(n.get('text') or '').split())
+                ordered.append((float(n.get('at') or 0), 0, {
+                    'key': ('n', int(n.get('id') or 0)), 'role': 'narrator', 'label': '旁白：', 'content': text}))
+        for turn in turns:
+            ordered.append((float(turn['at']), 1, {
+                'key': ('t', int(turn['seq'])), 'role': turn['role'], 'content': turn['content']}))
+        ordered.sort(key=lambda item: (item[0], item[1]))
+        return [item[2] for item in ordered]
 
-        结果提交时重新读账本并核对：期间被「忘了我」（forget_epoch 变了）、或所含旁白已被撤回，就整份丢弃，
-        绝不让迟到的结果把已撤回的内容写回摘要。
+    def _ask_summary(self, session: str, old: str, transcript: str, chars: int) -> str:
+        req = ModelRequest(
+            messages=[{'role': 'system', 'content': SUMMARY_PROMPT.replace('{chars}', str(int(chars)))},
+                      {'role': 'user', 'content': (('【已有摘要】\n' + old + '\n\n') if old else '')
+                       + '【新增内容】\n' + transcript}],
+            model='', temperature=0.3, max_tokens=int(self.cfg.get('narrator_max_tokens', 1800) or 1800))
+        try:
+            reply = self.r.gateway.chat(req, kind='scene', session_key=session)
+        except Exception:  # noqa: BLE001
+            logger.exception('剧情摘要请求异常 | %s', session[-16:])
+            return ''
+        if not reply.ok:
+            logger.warning('剧情摘要生成失败（%s）：%s', session[-16:], reply.error_code or '未知错误')
+            return ''
+        summary = _short(reply.text, chars + 40)
+        return summary if len(summary) >= 20 else ''
+
+    def _commit_summary_update(self, session: str, space: str, epoch: int, baseline: str,
+                               summary: str, done_keys: list) -> str:
+        store = self.r.store
+        with self._lock:
+            with store.transaction():
+                now_ledger = ledger_mod.get_ledger(store, session, space)
+                if (now_ledger is None or store.forget_epoch() != epoch
+                        or story_progress.ledger_token(now_ledger) != baseline):
+                    return ''                        # 期间被遗忘、撤回或已有别的新结果
+                now_ledger['summary'] = summary
+                for kind, number in done_keys:
+                    if kind == 't':
+                        now_ledger['covered_seq'] = max(int(now_ledger.get('covered_seq') or 0), int(number))
+                    else:
+                        now_ledger['sum_nid'] = max(int(now_ledger.get('sum_nid') or 0), int(number))
+                ledger_mod.save_ledger(store, session, space, now_ledger)
+                return story_progress.ledger_token(now_ledger)
+
+    def summarize(self, session: str, space: str) -> bool:
+        """把旧摘要 + 新旁白 + 新对话分段合并；返回是否写入。
+
+        每个片段只带不超过上限的行数和字数，超长单行可跨片段续读；提交时核对账本版本，
+        期间被「忘了我」、撤回、或已有别的新结果，就丢弃迟到的部分，绝不跳过未处理内容。
         """
         store = self.r.store
         ledger = ledger_mod.get_ledger(store, session, space)
@@ -451,42 +556,36 @@ class NarratorService:
             return False
         turns = ledger_mod.turns_in_space(store, session, space, after_seq=int(ledger.get('covered_seq') or 0),
                                           limit=200)
-        fresh_narrations = [n for n in ledger.get('narrations') or [] if int(n.get('id') or 0) > int(ledger.get('sum_nid') or 0)]
-        if not turns and not fresh_narrations:
+        fresh = [n for n in ledger.get('narrations') or []
+                 if int(n.get('id') or 0) > int(ledger.get('sum_nid') or 0)]
+        if not turns and not fresh:
             return False
+        rows = self._summary_rows(ledger, turns)
         epoch = store.forget_epoch()
-        items = [(float(n.get('at') or 0), '旁白：' + ' '.join(str(n.get('text') or '').split())) for n in fresh_narrations]
-        items += [(float(t['at']), ('歌伊：' if t['role'] == 'assistant' else '玩家：') + ' '.join(t['content'].split()))
-                  for t in turns]
-        transcript = '\n'.join(text for _, text in sorted(items, key=lambda item: item[0]))[-6000:]
+        baseline = story_progress.ledger_token(ledger)
         old = str(ledger.get('summary') or '').strip()
         chars = int(self.cfg.get('narrator_summary_chars', 700) or 700)
-        req = ModelRequest(
-            messages=[{'role': 'system', 'content': SUMMARY_PROMPT.replace('{chars}', str(int(chars)))},
-                      {'role': 'user', 'content': (('【已有摘要】\n' + old + '\n\n') if old else '') + '【新增内容】\n' + transcript}],
-            model='', temperature=0.3, max_tokens=int(self.cfg.get('narrator_max_tokens', 1800) or 1800))
-        reply = self.r.gateway.chat(req, kind='narrator', session_key=session)
-        if not reply.ok:
-            logger.warning('剧情摘要生成失败（%s）：%s', session[-16:], reply.error_code or '未知错误')
-            return False
-        summary = _short(reply.text, chars + 40)
-        if len(summary) < 20:
-            return False
-        included = [int(n['id']) for n in fresh_narrations]
-        with store.transaction():
-            now_ledger = ledger_mod.get_ledger(store, session, space)
-            if now_ledger is None or store.forget_epoch() != epoch:
-                return False
-            current = [int(n.get('id') or 0) for n in now_ledger.get('narrations') or []]
-            missing = [i for i in included if i not in current]
-            # 缺失的旁白如果落在当前窗口范围内 = 被撤回了；比窗口最老的还老 = 只是滚出了窗口，不算
-            if missing and (not current or max(missing) >= min(current)):
-                return False
-            now_ledger['summary'] = summary
-            if turns:
-                now_ledger['covered_seq'] = max(int(now_ledger.get('covered_seq') or 0), turns[-1]['seq'])
-            if included:
-                now_ledger['sum_nid'] = max(int(now_ledger.get('sum_nid') or 0), max(included))
-            ledger_mod.save_ledger(store, session, space, now_ledger)
-        logger.info('剧情摘要已更新 | %s | %d 句+%d 段旁白 -> %d 字', session[-16:], len(turns), len(included), len(summary))
-        return True
+        wrote, done, offset = False, [], 0
+        while rows:
+            segment = story_segments.next_segment(
+                rows, start_offset=offset, max_rows=SUMMARY_SEGMENT_ROWS, max_chars=SUMMARY_SEGMENT_CHARS,
+                merge_pairs=False, labels={'user': '玩家：', 'assistant': '歌伊：'})
+            if segment.transcript:
+                summary = self._ask_summary(session, old, segment.transcript, chars)
+                if not summary:
+                    return wrote
+                old = summary
+            done.extend(segment.completed)
+            if segment.all_complete:
+                new_baseline = self._commit_summary_update(session, space, epoch, baseline, old, done)
+                if not new_baseline:
+                    return wrote
+                wrote, baseline, done = True, new_baseline, []
+            if segment.resume_key is None:
+                break
+            rows = story_segments.rows_from(rows, segment.resume_key)
+            offset = segment.resume_offset
+        if wrote:
+            logger.info('剧情摘要已更新 | %s | %d 句+%d 段旁白 -> %d 字',
+                        session[-16:], len(turns), len(fresh), len(old))
+        return wrote

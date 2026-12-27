@@ -14,6 +14,7 @@ import time
 from typing import Any, Optional
 
 from . import usage_store
+from .dialogue import _purge_dialogue, next_seq, remember_seq
 
 # 事实判重用的归一化键：只留实义字符（中文、字母、数字），标点空白一律丢掉。
 # 这样「我喜欢喝牛奶。」和「我喜欢喝牛奶」会被认成同一条。
@@ -267,6 +268,7 @@ CREATE TABLE IF NOT EXISTS user_facts(
     keywords TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_ufact ON user_facts(session_key, user_id, valid_to);
+CREATE INDEX IF NOT EXISTS idx_ufact_active_owner ON user_facts(user_id, importance DESC, id DESC) WHERE valid_to=0;
 CREATE INDEX IF NOT EXISTS idx_ufact_norm ON user_facts(session_key, user_id, fact_norm);
 
 -- 事实回收站：容量淘汰（单人 12 条 / 单群 600 条）以前是**直接 DELETE**，
@@ -602,10 +604,7 @@ class SQLiteStore:
             raise ValueError('turn metadata must be object')
         encoded = json.dumps(metadata or {}, ensure_ascii=False, sort_keys=True, allow_nan=False)
         with self.transaction() as conn:
-            row = conn.execute(
-                'SELECT COALESCE(MAX(seq), 0) FROM turns WHERE session_key=?', (session_key,)
-            ).fetchone()
-            seq = int(row[0]) + 1
+            seq = next_seq(conn, session_key)
             inserted = conn.execute(
                 'INSERT INTO turns(session_key, seq, role, sender_id, sender_name, content, model, in_tokens, '
                 'out_tokens, created_at, metadata) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
@@ -658,7 +657,9 @@ class SQLiteStore:
         return found
 
     def clear_turns(self, session_key: str) -> None:
-        self._conn().execute('DELETE FROM turns WHERE session_key=?', (session_key,))
+        with self.transaction() as conn:
+            remember_seq(conn, session_key)
+            conn.execute('DELETE FROM turns WHERE session_key=?', (session_key,))
 
     # ---------------- memories ----------------
     def add_fact(self, user_key: str, fact: str, source: str = '') -> None:
@@ -1197,8 +1198,7 @@ class SQLiteStore:
                          include_global: bool = True) -> int:
         """清空某个用户的事实（返回清掉的有效条数）。
 
-        注意方法名：旧的 memories 表已经有 clear_user_facts(user_key)，
-        这里不能再叫同名，否则会把旧方法覆盖掉（实测踩过）。
+        与旧 memories 表的 clear_user_facts(user_key) 分开。
 
         `include_global=True` 会连**全局范围**（session_key='global'）的事实一起清掉：
         「忘了我」以前只删当前群的，而跨群偏好存在 global 里，于是她换个群还记得你
@@ -1223,8 +1223,7 @@ class SQLiteStore:
                 'AND valid_to=0' % placeholders, args).fetchone()
             conn.execute('DELETE FROM user_facts WHERE session_key IN (%s) AND user_id=?' % placeholders, args)
             conn.execute('DELETE FROM user_facts_archive WHERE session_key IN (%s) AND user_id=?' % placeholders, args)
-            conn.execute('DELETE FROM memory_buffer WHERE session_key=? AND sender_id=? AND id<=?',
-                         (str(session_key), uid, high))
+            _purge_dialogue(conn, str(session_key), uid, high)
             for scope in sessions:
                 conn.execute('DELETE FROM memories WHERE user_key=?', (f'{scope}|u|{uid}',))
             conn.execute('DELETE FROM user_impressions WHERE user_id=?', (uid,))

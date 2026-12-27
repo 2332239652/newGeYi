@@ -38,7 +38,7 @@ class OutfitAttachmentTest(TestCase):
         self.send(self.attachment)
         req, = self.client.requests
         self.assertEqual([1.5, 4.0], build_body(req, 42)['parameters']['director_reference_strength_values'])
-        llm, _ = self.runtime.gateway.requests[0]
+        llm, _ = self.runtime.gateway.requests[1]
         self.assertIn('坐在草地上', llm.messages[-1]['content'])
         self.assertEqual(2, quota.used_this_week(self.runtime.store, UID, NOW))
 
@@ -73,7 +73,7 @@ class OutfitAttachmentTest(TestCase):
             [entry['caption']['base_caption'] for entry in body['director_reference_descriptions']],
         )
         self.assertEqual([0.0, 0.0], body['director_reference_secondary_strength_values'])
-        llm, _ = self.runtime.gateway.requests[0]
+        llm, _ = self.runtime.gateway.requests[1]
         self.assertNotIn('【图片】', llm.messages[-1]['content'])
         self.assertNotIn('base64', llm.messages[-1]['content'])
         self.assertEqual(2, quota.used_this_week(self.runtime.store, UID, NOW))
@@ -81,7 +81,7 @@ class OutfitAttachmentTest(TestCase):
     def test_adjacent_op_image_does_not_replace_scene(self):
         raw = '歌伊换装' + self.attachment.replace('CQ:', 'OP:') + '在湖边散步'
         self.send(raw)
-        llm, _ = self.runtime.gateway.requests[0]
+        llm, _ = self.runtime.gateway.requests[1]
         self.assertIn('在湖边散步', llm.messages[-1]['content'])
         self.assertNotIn('【图片】', llm.messages[-1]['content'])
 

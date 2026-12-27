@@ -3,7 +3,18 @@ from __future__ import annotations
 
 from io import BytesIO
 
-from .card_renderer import _font
+from . import pop_art as art
+from .card_renderer import _font, _pil
+
+# 内层沿用游戏自己的物理坐标，固定偏移只用于像素绘制。
+INSET = 36
+
+
+def frame(board):
+    im, drawing, _ = _pil()
+    page = art.sheet(im, drawing, board.width + INSET * 2, board.height + INSET * 2, pad=20)
+    page.paste(board, (INSET, INSET))
+    return page
 
 
 def label(draw, xy, text, size, ink, *, bold=True, anchor='mm'):
@@ -12,7 +23,7 @@ def label(draw, xy, text, size, ink, *, bold=True, anchor='mm'):
 
 def indexed(canvas, colors):
     """背景只量化一次。动的部分用保留色，避免每帧找调色板和静止区域闪烁。"""
-    layer = canvas.quantize(colors=128, method=2)
+    layer = canvas.quantize(colors=128, method=0)
     palette = layer.getpalette()[:384]
     for color in colors:
         palette.extend(bytes.fromhex(color.lstrip('#')))

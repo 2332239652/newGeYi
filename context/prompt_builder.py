@@ -554,7 +554,7 @@ class PromptBuilder:
                 system_parts.append('【本群背景（资料）】\n' + bg)
 
         # 长期记忆：L2（关于说话人的事实）+ L3（歌伊自己的记忆）+ L1（群摘要）
-        if cfg.get('memory_enabled', True):
+        if cfg.get('memory_enabled', True) and scene_brief.can_read_memory(self.store, msg):
             policy = None
             if self.relationship is not None:
                 try:
@@ -584,7 +584,7 @@ class PromptBuilder:
         try:
             brief_block = ('' if ledger_text else
                            scene_brief.to_prompt(self.store, msg.session.as_text(), cfg,
-                                                 space_id=self._space_id(msg)))
+                                                 space_id=self._space_id(msg), source_limit=msg.memory_record_id))
         except Exception:  # noqa: BLE001 - 纸条坏了不能影响出话
             brief_block = ''
         if brief_block:

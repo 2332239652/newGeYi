@@ -4,7 +4,7 @@
 画面导演与参考图分工：
 - **角色属性交给精确参考**（见 portraits.py）：画面只写动作、表情、镜头、场景、光线与道具。
   处境明确要求的临时换装仍通过 outfit_note 表达。
-- 提示词**不用固定词表**，靠系统提示词约束 + 本地硬规则兜底（`validate`）：
+- 先分析画面亮点和搜索词，再用完整本地词表查词；最终提示词不靠固定串，仍过系统提示词约束 + 本地硬规则（`validate`）：
   人数/分级/世界观（没有手机电脑）/不可出现的内容，按好感阶段分档；
 - 歌伊不是很公开，风险管控适度：硬禁止的只有裸露/性行为/未成年向标签与现代电子设备，其余靠提示词。
 
@@ -19,9 +19,9 @@ import re
 from dataclasses import dataclass
 
 from ..models import ModelRequest
-from . import v5_prompt
+from . import prompt_search, v5_prompt
 from .client import SIZES, ImageRequest
-from .outfit import CONFLICT, WRITER_RULE, plan_conflicts
+from .outfit import CONFLICT, WRITER_RULE, plan_conflicts, scene_conflicts
 from .portraits import DEFAULT_PORTRAIT, describe_for_prompt, normalize_key
 from .situation import Situation
 
@@ -279,6 +279,7 @@ def placeholder_plan(situation: Situation) -> ScenePlan:
 
 def build_messages(
     situation: Situation, retry_note: str = '', *, locked_outfit: bool = False, model: str = '',
+    evidence: dict | None = None,
 ) -> list:
     system = SYSTEM_PROMPT.replace('__PORTRAITS__', describe_for_prompt())
     if model.startswith('nai-diffusion-5-'):
@@ -286,13 +287,27 @@ def build_messages(
     if locked_outfit:
         system += WRITER_RULE
     user = situation.describe() + '\n\n请写这一刻的画面提示词。'
+    if evidence is not None:
+        system += prompt_search.EVIDENCE_RULE
+        user += prompt_search.render_evidence(evidence)
     if retry_note:
         user += f'\n\n【上一次不合格：{retry_note}。请重写。】'
     return [{'role': 'system', 'content': system}, {'role': 'user', 'content': user}]
 
 
+def _search_allowed(text: str, locked_outfit: bool) -> bool:
+    """查词只提供普通艺术表现候选，不放宽最终画面规则。"""
+    normalized = text.replace('_', ' ').replace('-', ' ')
+    if _has(normalized, _HARD_BAN + _MODERN + _TIER_INTIMATE + _TIER_SENSITIVE):
+        return False
+    if re.search(r'色情|裸体|露点|挑逗|性行为|乳头|阴茎|阴道|幼女|未成年|内衣|胸罩|内裤|'
+                 r'\b(?:fetish|erotic|lewd|porn|arousal|crotch)\b|rating\s*:', normalized, re.I):
+        return False
+    return not (locked_outfit and scene_conflicts(normalized))
+
+
 class PromptWriter:
-    """调后台模型写计划；两次内写不出合格的返回 None（调用方不画图，不要拿一张「随便什么」的图顶上）。"""
+    """前台画面导演：先规划查词，再写最终计划（仍最多重写一次）；失败不画图。"""
 
     def __init__(self, gateway, max_tokens: int = 6000, temperature: float = 0.8, allow_intimate: bool = True):
         self.gateway = gateway
@@ -300,13 +315,40 @@ class PromptWriter:
         self.max_tokens = max_tokens
         self.temperature = temperature
 
+    def _search(self, situation: Situation, session_key: str, locked_outfit: bool) -> tuple[dict | None, str]:
+        req = ModelRequest(
+            messages=prompt_search.build_search_messages(situation, locked_outfit=locked_outfit),
+            model='', temperature=0.4, max_tokens=2800, thinking_effort='low',
+        )
+        try:
+            reply = self.gateway.chat(req, kind=KIND, session_key=session_key)
+        except Exception as exc:  # noqa: BLE001 - 网关边界
+            logger.exception('画面导演：第一阶段查词规划模型请求异常')
+            return None, f'第一阶段查词规划异常 {type(exc).__name__}'
+        if not getattr(reply, 'ok', False):
+            return None, f'第一阶段查词规划网关失败 {getattr(reply, "error_code", "")}'
+        try:
+            evidence = prompt_search.prepare_evidence(
+                extract_json(getattr(reply, 'text', '')), lambda text: _search_allowed(text, locked_outfit),
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning('画面导演：第一阶段查词失败 %s', type(exc).__name__)
+            return None, f'第一阶段查词失败 {type(exc).__name__}'
+        logger.debug('画面导演：扫描 %d 条词表，检索 %d 项', evidence['scanned_rows'], len(evidence['queries']))
+        return evidence, ''
+
     def write(
         self, situation: Situation, session_key: str = '', *, locked_outfit: bool = False, model: str = '',
     ) -> tuple[ScenePlan | None, list]:
         """返回 (计划或 None, 过程日志[(尝试序号, 原因/ok)])。"""
+        evidence, failure = self._search(situation, session_key, locked_outfit)
+        if evidence is None:
+            return None, [(0, failure)]
         trace, note = [], ''
         for attempt in range(1, 3):
-            messages = build_messages(situation, note, locked_outfit=locked_outfit, model=model)
+            messages = build_messages(
+                situation, note, locked_outfit=locked_outfit, model=model, evidence=evidence,
+            )
             req = ModelRequest(messages=messages, model='',
                                temperature=self.temperature,
                                max_tokens=self.max_tokens, thinking_effort='max')

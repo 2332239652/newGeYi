@@ -64,6 +64,10 @@ def onebot(msg, action, payload):
         return None
 
 
+def _visit(msg):
+    return (getattr(msg, 'memory_space_id', '') or 'chat', getattr(msg, 'space_generation', 0))
+
+
 def lookup(msg, ident, extract):
     # OlivOS 的 get_msg 包装会丢弃群号。直接向当前账号的 OneBot 查询并校验会话。
     try:
@@ -145,7 +149,9 @@ class QuoteCache:
                 quotes.append(None)
                 continue
             found, quote = self.find(part, ident)
-            if not found and attempts < 2:
+            # OneBot 没有本地篇章和代次。清空/切换之后只能接受已验证出处的缓存引用。
+            unbroken = not part.space_generation and (part.memory_space_id or 'chat') == 'chat'
+            if not found and unbroken and attempts < 2:
                 attempts += 1
                 quote = lookup(part, ident, extract)
             quotes.append(quote)

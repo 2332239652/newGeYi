@@ -13,14 +13,14 @@ import copy
 import re
 
 from .. import config as plugin_config
+from ..memory import chapter_files, story_ledger
 from ..memory import immersion as immersion_mod
-from ..memory import story_ledger
-from ..memory.spaces import current_space
+from ..memory.spaces import current_space, exploration_enabled, list_stories
 from ..models import IncomingMessage
 from ..presentation.renderer import escape_message_text
 from ..runtime import sponsor_models
 from .command_registry import NOT_HANDLED
-from .command_table import COMPANION_INTRO, COMPANION_LABEL, COMPANION_MODES
+from .command_table import COMPANION_INTRO, COMPANION_LABEL, COMPANION_MODES, IMMERSION_GROUP_DENY
 
 SLEEP_NOT_READY = '作息模块还没初始化（重载一次试试）。'
 
@@ -102,9 +102,63 @@ class ExtraCommands:
     def _cmd_story_recap_delete(self, msg: IncomingMessage, arg: str) -> str:
         return self._cmd_story_recap(msg, arg, delete=True)
 
-    def _cmd_story_open_by(self, msg: IncomingMessage, resume: bool, arg: str) -> str:
+    def _discard_context(self, key):
+        live = getattr(self.r, 'live_context', None)
+        if live is not None and hasattr(live, 'clear_session'):
+            live.clear_session(key)
+        images = getattr(self.r, 'images', None)
+        if images is not None and hasattr(images, 'clear_session'):
+            images.clear_session(key)
+        turns = getattr(self.r, 'private_turns', None)
+        if turns is not None and hasattr(turns, 'clear_session'):
+            turns.clear_session(key)
+
+    def _cmd_play_branch(self, msg, arg):
         if self._immersion_closed():
             return '沉浸模式暂时没有开放哦。'
+        try:
+            source, dest = chapter_files.fork_here(self.r.store, msg.session.as_text(), arg)
+        except ValueError as exc:
+            return self._plain_command_text(str(exc))
+        return f'已从存档 {source} 分支到 {dest}。继承设定、进度和剧情片段，原篇的约定仍在原篇。'
+
+    def _cmd_play_progress(self, msg, arg):
+        return self._plain_command_text(chapter_files.set_progress(self.r.store, msg.session.as_text(), arg))
+
+    def _cmd_play_status(self, msg: IncomingMessage) -> str:
+        db, key = self.r.store, msg.session.as_text()
+        with db.transaction():
+            space = current_space(db, key)
+            title = '日常私聊'
+            if space != 'chat':
+                title = '旧篇章 · 可回日常'
+                for i, row in enumerate(list_stories(db, key), 1):
+                    if row['space_id'] == space:
+                        title = f"存档 {i} · {self._plain_command_text(row['title'])}"
+                        break
+            lore = '背景丰富 · 每轮 1.2 份' if exploration_enabled(db, key) else '背景标准 · 每轮 1 份'
+            active = db.get_setting('privactive.consent:' + key) != '0'
+            if space != 'chat' or db.get_setting('private_companion:quiet:' + key) == '1':
+                invite = '日常主动联系暂停'
+            elif not active or not self.r.config.get('private_active_enabled', False):
+                invite = '主动联系已关闭'
+            else:
+                invite = '允许日常主动联系'
+            hint = '发「回日常」暂停并保留进度' if space != 'chat' else '发「开始共演 名称」或「看存档」'
+            if space != 'chat':
+                scope = '只读本篇剧情资料'
+            else:
+                memory = getattr(self.r, 'memory', None)
+                scope = ('群聊记忆' + ('开' if memory.share_status(key)['enabled'] else '关')) if memory else '日常'
+            return '\n'.join((title, lore, scope, self._cmd_companion(msg, 'status'), invite, hint))
+
+    def _cmd_story_open_by(self, msg: IncomingMessage, resume: bool, arg: str) -> str:
+        if msg.is_group:
+            return IMMERSION_GROUP_DENY
+        if self._immersion_closed():
+            return '沉浸模式暂时没有开放哦。'
+        if not chapter_files.valid_directory(self.r.store, msg.session.as_text()):
+            return '存档目录异常，已保留原记录。'
         return self._cmd_story_open(msg, arg.strip(), resume=resume)
 
     def _cmd_relation_admin_cmd(self, msg: IncomingMessage, verb: str, arg: str = '') -> str:
@@ -201,6 +255,8 @@ class ExtraCommands:
         if self._immersion_closed():
             return '沉浸模式暂时没有开放哦。'
         if kind == 'on':
+            if not chapter_files.valid_directory(self.r.store, msg.session.as_text()):
+                return '存档目录异常，已保留原记录。'
             return self._cmd_immersion_on(msg, arg)
         return self._cmd_immersion_status(msg)
 
@@ -290,6 +346,11 @@ class ExtraCommands:
         service = self._image_service(msg)
         receive = getattr(service, 'receive_outfit_picture', None)
         return bool(receive and receive(msg))
+
+    def _cmd_image_cancel(self, msg: IncomingMessage):
+        service = self._image_service(msg)
+        cancel = getattr(service, 'cancel', None)
+        return cancel(msg) if callable(cancel) else '这里没有可取消的图片任务。'
 
     def _cmd_image_quota(self, msg: IncomingMessage):
         service = self._image_service(msg)

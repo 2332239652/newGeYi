@@ -116,7 +116,8 @@ class EpisodeCommandsTest(unittest.TestCase):
         self.assertNotIn('[CQ:', output)
         self.assertNotIn('[OP:', output)
         self.assertIn('&amp;#91;', output)
-        output = self.run_command('新建剧情 [OP:at,id=all]')
+        self.assertTrue(self.router.try_handle(private_message('新建剧情 [OP:at,id=all]')))
+        output = self.replies[-1]
         self.assertNotIn('[OP:', output)
         self.assertIn('&#91;', output)
 
@@ -125,6 +126,15 @@ class EpisodeCommandsTest(unittest.TestCase):
                     '纠正经历 1 ' + '字' * 401):
             self.assertIn('格式', self.run_command(cmd))
         self.assertFalse(self.router.try_handle(message('普通聊天')))
+
+    def test_private_archive_requires_warning_even_on_direct_confirm(self):
+        key = private_message().session.as_text()
+        self.router.try_handle(private_message('开始共演 旧港'))
+        sid = current_space(self.store, key)
+        self.assertTrue(sid.startswith('story:'))
+        self.router.try_handle(private_message('确认忘了我'))
+        self.assertIn('全部剧情存档', self.replies[-1])
+        self.assertEqual(current_space(self.store, key), sid)
 
     def test_story_command_pause_resume_and_restart(self):
         pkey = private_message().session.as_text()
@@ -264,13 +274,15 @@ class StoryCommandPermissionTest(unittest.TestCase):
 
     def test_group_admin_and_master_can_switch(self):
         self.is_admin = True
-        self.assertIn('已新开', self.send(message('新建剧情 管理员开的')))
-        self.assertNotEqual(current_space(self.store, self.group_key), 'chat')
+        for command in ('新建剧情 管理员开的', '重开剧情 另一篇', '续接剧情1'):
+            self.assertIn(IMMERSION_GROUP_DENY, self.send(message(command)))
+            self.assertEqual(current_space(self.store, self.group_key), 'chat')
+        self.assertIn('已开启', self.send(message('剧情模式开')))
         self.is_admin = False
         self.is_master = True
         self.assertIn('世界书恢复日常注入上限', self.send(message('剧情模式关')))
-        # 关剧情模式只改注入开关，篇章由「沉浸模式关」负责停（2026-11-27 新语义）
-        self.assertNotEqual(current_space(self.store, self.group_key), 'chat')
+        self.assertIn(IMMERSION_GROUP_DENY, self.send(message('新建剧情 骰主开的')))
+        self.assertEqual(current_space(self.store, self.group_key), 'chat')
         self.assertIn(IMMERSION_GROUP_DENY, self.send(message('沉浸模式关')))
 
     def test_plain_member_can_read_group_story_commands(self):

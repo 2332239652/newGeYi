@@ -352,7 +352,7 @@ class EventTimeoutServiceTest(unittest.TestCase):
         base.update(kw)
         return base
 
-    def test_pending_event_times_out_after_six_injected_turns(self):
+    def test_unrelated_turn_never_completes_event(self):
         self.svc.force_stage(self.uid, 0)
         rel = self.svc.load(self.uid)
         rel.affection, rel.days_active = 15.0, 5
@@ -365,7 +365,10 @@ class EventTimeoutServiceTest(unittest.TestCase):
         self.assertEqual(int(rel.flags.get('event_turns') or 0),
                          self.svc.params().event_timeout_turns)
         self._turn('今天镇上的天气倒是难得的晴', now=time.time(),
-                   verdict=self._v(1, 'care', 1))                     # 评审没判完成，靠超时兜底
+                   verdict=self._v(1, 'care', 1))
+        self.assertEqual(self.svc.load(self.uid).stage, 0)
+        self.assertFalse(self.svc.load(self.uid).flags.get('event_C_done'))
+        self._turn('草药已经分装好了', now=time.time(), verdict=self._v(event_done=True))
         rel = self.svc.load(self.uid)
         self.assertTrue(rel.flags.get('event_C_done'))
         self.assertEqual(rel.flags.get('pending_event'), '')
@@ -406,11 +409,27 @@ class EventTimeoutServiceTest(unittest.TestCase):
         rel = self._time_out(self._v(1, 'spam', 0))
         self.assertFalse(rel.flags.get('event_C_done'))
 
-    def test_clean_turn_still_times_out(self):
-        """正常的一轮照样靠超时兜底 —— 别把门槛修成彻底过不去。"""
+    def test_pause_even_with_positive_judge(self):
+        self._seed_pending()
+        for _ in range(self.svc.params().event_timeout_turns):
+            self._block()
+        self._turn('我想先暂停，别再说这个了', now=time.time(), verdict=self._v(event_done=True))
+        rel = self.svc.load(self.uid)
+        self.assertFalse(rel.flags.get('event_C_done'))
+        self.assertEqual(rel.stage, 0)
+
+        self.assertEqual(self.svc.proactive_state(self.uid)['pending_event'], '')
+        self._block()
+        self._turn('今天是个不错的晴天', now=time.time(), verdict=self._v(event_done=True))
+        self.assertEqual(self.svc.load(self.uid).stage, 0)
+        self._turn('继续羁绊', now=time.time(), verdict=self._v())
+        self.assertEqual(self.svc.proactive_state(self.uid)['pending_event'], 'C')
+
+    def test_clean_turn_without_proof_stays_pending(self):
         self._seed_pending()
         rel = self._time_out(self._v(1, 'care', 1))
-        self.assertTrue(rel.flags.get('event_C_done'))
+        self.assertFalse(rel.flags.get('event_C_done'))
+        self.assertEqual(rel.flags['pending_event'], 'C')
 
 
 @requires_full_worldbook

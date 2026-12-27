@@ -1229,7 +1229,7 @@ class Runtime:
             except Exception:
                 pass
         # 记下自己发出的图片（立绘/表情包），进入最近可视图队列
-        self.images.remember_assistant(msg.session.as_text(), rendered.text)
+        self.images.remember_assistant(msg.session.as_text(), rendered.text, msg)
         if is_active:
             self.attention.note_active_sent(msg.session.as_text())
             self.store.mark_active_decision_sent(row_id, result.latency_ms)

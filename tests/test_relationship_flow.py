@@ -264,8 +264,12 @@ class ThunderEventTest(Base):
         self.assertEqual(self.svc.load(self.uid).flags['event_F_response_turns'], 0)
         ordinary = ('午饭有番茄和烤土豆', '图书馆的书终于还了', '夜里街上的猫都躲起来了',
                     '下个周末我要去逛集市', '刚收到一个很久没联系的朋友的消息')
-        for text in ordinary:
-            self.play(text)
+        # 明确模拟披露后的收信顺序。Windows 时钟相邻两次取值可能相同，同刻不算事后回应。
+        stamp = self.svc.load(self.uid).flags['event_F_disclosed_at']
+        self.play('我在，愿意听你继续说。', verdict=self.ACCEPTED, received_at=stamp)
+        self.assertEqual(self.svc.load(self.uid).flags['event_F_response_turns'], 0)
+        for index, text in enumerate(ordinary, start=1):
+            self.play(text, received_at=stamp + index * 0.001)
         self.assertEqual(self.svc.load(self.uid).flags['event_F_response_turns'], 5)
         blocked = (
             (ordinary[-1], self.ACCEPTED),
@@ -281,7 +285,11 @@ class ThunderEventTest(Base):
                 rel = self.svc.load(self.uid)
                 self.assertEqual(rel.stage, 3)
                 self.assertEqual(rel.flags['event_F_response_turns'], 5)
-        self.play('刚才那阵雷声已经停了吧', verdict=dict(self.NEUTRAL, delta=2, tag='care'))
+        self.play('刚才那阵雷声已经停了吧', verdict=self.ACCEPTED)
+        self.assertEqual(self.svc.load(self.uid).flags['event_F_response_turns'], 5)
+        self.play('继续羁绊', verdict=self.NEUTRAL)
+        self.assertEqual(self.svc.load(self.uid).stage, 3)
+        self.play('没事的，不用怕，我会陪着你慢慢说。', verdict=self.ACCEPTED)
         self.assertEqual(self.svc.load(self.uid).stage, 4)
 
     def test_legacy_completion_and_forced_reset_remain_compatible(self):

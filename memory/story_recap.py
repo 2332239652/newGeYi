@@ -33,6 +33,7 @@ import re
 import threading
 import time
 
+from . import story_progress, story_segments
 from .spaces import current_space, list_stories
 
 logger = logging.getLogger('newGeYi.story_recap')
@@ -46,6 +47,7 @@ FALLBACK_LIMIT = 400
 PER_RECAP_INJECT = 320       # 注入时每份小结最多取多少字
 TRANSCRIPT_MAX_CHARS = 6000
 TRANSCRIPT_MAX_ROWS = 300
+SEGMENT_MAX_ROWS = 40          # 每次摘要调用最多带多少句；优先按一问一答成对
 MAX_ATTEMPTS = 3
 RETRY_SECONDS = 300
 BATCH_PER_TICK = 2           # 骰主一次性重置很多会话时，每轮最多处理几个，免得瞬间打爆渠道
@@ -117,6 +119,24 @@ def _squash(text, limit: int) -> str:
     if len(clean) > limit:
         clean = clean[:limit].rstrip('，,、；;。 ') + '…'
     return clean
+
+
+def _load_turns(store, session_key: str, space_id: str, after_seq: int) -> list[dict]:
+    """按 seq 取这一篇章里非空的新对话，供分段和就绪判断共用。"""
+    rows = store._conn().execute(
+        'SELECT seq, role, content, metadata FROM turns WHERE session_key=? AND seq>? '
+        'AND metadata LIKE ? ORDER BY seq LIMIT ?',
+        (session_key, int(after_seq), f'%{space_id}%', TRANSCRIPT_MAX_ROWS)).fetchall()
+    out = []
+    for seq, role, content, metadata in rows:
+        try:
+            meta = json.loads(metadata or '{}')
+        except (TypeError, ValueError):
+            meta = {}
+        text = str(content or '')
+        if isinstance(meta, dict) and meta.get('space_id') == space_id and text.strip():
+            out.append({'seq': int(seq), 'role': role, 'content': text})
+    return out
 
 
 def _title_of(store, session_key: str, space_id: str) -> str:
@@ -209,12 +229,20 @@ def mark_exit(store, session_key: str, space_id: str, now: float | None = None) 
         seq = 1 + max([int(r.get('ended_seq') or 0) for r in list_recaps(store, session_key)] or [0])
         if ledger_summary:
             # 旁白一直在维护这篇剧情的滚动摘要：直接用它，覆盖到的对话之后的增量由后台再并进去
-            data = {'title': title, 'summary': ledger_summary, 'status': 'ready',
+            covered = int(ledger.get('covered_seq') or 0)
+            status = 'partial' if _load_turns(store, session_key, space_id, covered) else 'ready'
+            data = {'title': title, 'summary': ledger_summary, 'status': status,
                     'ended_at': stamp, 'ended_ts': exact, 'ended_seq': seq,
-                    'covered_seq': int(ledger.get('covered_seq') or 0), 'updated_at': stamp}
-        elif existing and existing.get('status') == 'ready':
+                    'covered_seq': covered, 'updated_at': stamp}
+        elif existing and existing.get('status') in ('ready', 'partial'):
             # 已有正式小结：保留它，只更新结束时间；新增对话由后台增量并进去
             data = dict(existing, ended_at=stamp, ended_ts=exact, ended_seq=seq, title=title)
+            if 'covered_seq' in existing:
+                pending_rows = _load_turns(store, session_key, space_id, int(existing.get('covered_seq') or 0))
+            else:                                       # 旧存档没有覆盖位置：用上次登记的对话数判断有没有新增
+                pending_rows = count > int(existing.get('turns') or 0)
+            if data.get('status') == 'ready' and pending_rows:
+                data['status'] = 'partial'
         else:
             data = {'title': title, 'summary': build_fallback(store, session_key, space_id, title),
                     'status': 'fallback', 'ended_at': stamp, 'ended_ts': exact, 'ended_seq': seq,
@@ -301,6 +329,8 @@ def recall_block(store, session_key: str, space_id: str, query: str,
         text += '；剧情里已确认、还没完成的约定：' + '；'.join(pending)
     if best.get('status') == 'fallback':
         text += '（小结较简略）'
+    elif best.get('status') == 'partial':
+        text += '（小结还在整理中）'
     block = ('【你们一起演过的故事（剧情里发生的事，不是现实；这是你们的共同回忆，可以自然聊起，'
              '但别把它当成对方现实生活里的事实，也别说得比记录更详细）】\n' + text)
     return block[:max_chars]
@@ -311,7 +341,12 @@ def format_list(rows: list[dict]) -> str:
     lines = ['【你们演过的故事】']
     for idx, row in enumerate(rows, 1):
         day = time.strftime('%Y-%m-%d', time.localtime(int(row.get('ended_at') or 0))) if row.get('ended_at') else '—'
-        state = '小结已生成' if row.get('status') == 'ready' else '小结较简略（后台整理中）'
+        if row.get('status') == 'ready':
+            state = '小结已生成'
+        elif row.get('status') == 'partial':
+            state = '小结整理中（已保留当前部分）'
+        else:
+            state = '小结较简略（后台整理中）'
         lines.append(f'{idx}. 「{row.get("title") or "剧情"}」 {day} 退出 · {state}')
         lines.append('   ' + _squash(row.get('summary'), 90))
     lines.append('查看全文：剧情回顾 编号 | 删除：删除回顾 编号')
@@ -412,19 +447,7 @@ class StoryRecapKeeper:
         return now < float(state.get('until') or 0)
 
     def _new_turns(self, session_key: str, space_id: str, after_seq: int) -> list[dict]:
-        rows = self.store._conn().execute(
-            'SELECT seq, role, content, metadata FROM turns WHERE session_key=? AND seq>? '
-            'AND metadata LIKE ? ORDER BY seq LIMIT ?',
-            (session_key, int(after_seq), f'%{space_id}%', TRANSCRIPT_MAX_ROWS)).fetchall()
-        out = []
-        for seq, role, content, metadata in rows:
-            try:
-                meta = json.loads(metadata or '{}')
-            except (TypeError, ValueError):
-                meta = {}
-            if isinstance(meta, dict) and meta.get('space_id') == space_id:
-                out.append({'seq': int(seq), 'role': role, 'content': str(content or '')})
-        return out
+        return _load_turns(self.store, session_key, space_id, after_seq)
 
     @staticmethod
     def _transcript(rows: list[dict]) -> str:
@@ -436,8 +459,23 @@ class StoryRecapKeeper:
         joined = '\n'.join(lines)
         return joined[-TRANSCRIPT_MAX_CHARS:] if len(joined) > TRANSCRIPT_MAX_CHARS else joined
 
+    def _next_rows(self, session_key: str, space_id: str, recap: dict) -> tuple[list[dict], int]:
+        """从已确认覆盖处或单行断点处取下一批；返回（行，首行已消费字数）。"""
+        covered = int(recap.get('covered_seq') or 0)
+        cursor_seq = int(recap.get('cursor_seq') or 0)
+        cursor_offset = int(recap.get('cursor_offset') or 0)
+        if cursor_seq > covered:
+            rows = self._new_turns(session_key, space_id, cursor_seq - 1)
+            start = cursor_offset if rows and rows[0]['seq'] == cursor_seq else 0
+            return rows, max(0, start)
+        return self._new_turns(session_key, space_id, covered), 0
+
     def process(self, session_key: str, space_id: str) -> bool:
-        """生成并保存一份正式小结；返回是否写入了新内容。"""
+        """生成并保存一份正式小结；返回是否写入了新内容。
+
+        每次只处理一个按行数/字数切好的片段。单行超长时记下断点，只有连续覆盖到末尾
+        才标 ready；中途失败或并发变化都不会让 covered_seq 越过未读完的内容。
+        """
         now = time.time()
         recap = get_recap(self.store, session_key, space_id)
         if recap is None:
@@ -448,30 +486,59 @@ class StoryRecapKeeper:
             return False
         if self._backing_off(session_key, space_id, now):
             return False
-        covered = int(recap.get('covered_seq') or 0)
-        rows = self._new_turns(session_key, space_id, covered)
+        rows, start = self._next_rows(session_key, space_id, recap)
         if not rows:
-            self._clear_pending(session_key, space_id)             # 没有新内容：现有小结（保底或正式）就是最新
+            with self.store.transaction():
+                fresh = get_recap(self.store, session_key, space_id)
+                if fresh and fresh.get('status') == 'partial' and not self._next_rows(
+                        session_key, space_id, fresh)[0]:
+                    fresh['status'] = 'ready'                      # 没有未读内容了，结束「整理中」
+                    fresh.pop('cursor_seq', None)
+                    fresh.pop('cursor_offset', None)
+                    _save(self.store, session_key, space_id, fresh)
+            self._clear_pending(session_key, space_id)
             return False
-        epoch = self.store.forget_epoch()
-        transcript = self._transcript(rows)
-        old = recap.get('summary') if recap.get('status') == 'ready' else ''
+        items = [{'key': row['seq'], 'role': row['role'], 'content': row['content']} for row in rows]
+        segment = story_segments.next_segment(
+            items, start_offset=start, max_rows=SEGMENT_MAX_ROWS, max_chars=TRANSCRIPT_MAX_CHARS)
+        transcript = segment.transcript
+        if not transcript:
+            self._clear_pending(session_key, space_id)
+            return False
+        old = recap.get('summary') if recap.get('status') in ('ready', 'partial') else ''
         user_text = (('【已有小结】\n' + old + '\n\n') if old else '') + '【新增对话】\n' + transcript
+        epoch = self.store.forget_epoch()
+        baseline = story_progress.recap_token(recap)
         summary = self._ask(session_key, user_text)
         if not summary:
             self._fail(session_key, space_id, now)
             return False
+        return self._commit_recap(session_key, space_id, segment, summary, now, epoch, baseline)
+
+    def _commit_recap(self, session_key: str, space_id: str, segment, summary: str,
+                      now: float, epoch: int, baseline: str) -> bool:
         with self.store.transaction():
             fresh = get_recap(self.store, session_key, space_id)
             if (self.store.forget_epoch() != epoch or fresh is None
-                    or not self.store.get_setting(_key(PENDING_PREFIX, session_key, space_id))):
-                return False                                       # 期间被遗忘/删除：丢弃迟到的结果
-            fresh.update(summary=summary, status='ready', covered_seq=rows[-1]['seq'],
+                    or not self.store.get_setting(_key(PENDING_PREFIX, session_key, space_id))
+                    or story_progress.recap_token(fresh) != baseline):
+                return False                                       # 期间被遗忘/删除/改过：丢弃迟到结果
+            fresh.update(summary=summary, status='partial' if segment.more else 'ready',
                          updated_at=int(now), turns=int(fresh.get('turns') or 0))
+            if segment.completed:
+                fresh['covered_seq'] = max(int(fresh.get('covered_seq') or 0), int(segment.completed[-1]))
+            if segment.more and segment.resume_key is not None:
+                fresh['cursor_seq'] = int(segment.resume_key)
+                fresh['cursor_offset'] = int(segment.resume_offset)
+            else:
+                fresh.pop('cursor_seq', None)
+                fresh.pop('cursor_offset', None)
             _save(self.store, session_key, space_id, fresh)
-            self._clear_pending(session_key, space_id)
             self.store.set_setting(_key(FAIL_PREFIX, session_key, space_id), '')
-        logger.info('篇章小结已生成 | %s | %d 句 -> %d 字', str(session_key)[-14:], len(rows), len(summary))
+            if not segment.more:
+                self._clear_pending(session_key, space_id)
+        logger.info('篇章小结%s | %s | %d 字', '继续整理' if segment.more else '已生成',
+                    str(session_key)[-14:], len(summary))
         return True
 
     def _ask(self, session_key: str, user_text: str) -> str:

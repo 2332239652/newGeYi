@@ -62,7 +62,7 @@ def retrieve(web, query):
         logger.info('自主搜索返回 %d 条有效摘要', len(sources))
         if sources:
             return query + '\n' + '\n'.join(sources)
-    except Exception:
+    except Exception:  # noqa: BLE001 - 外部搜索插件错误不能中断正常回复
         logger.warning('自主搜索异常，按无资料处理')
     return '未取得可用搜索结果。'
 

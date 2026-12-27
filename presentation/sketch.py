@@ -3,15 +3,13 @@ from __future__ import annotations
 
 import math
 
+from . import pop_art as art
 from .card_renderer import _Ctx, _draw_text, _pil
-from .play_art import gif, indexed, label, png
+from .play_art import INSET, gif, indexed, label, png
+from .play_art import frame as framed
+from .pop_art import CYAN as MINT
+from .pop_art import INK, PAPER, RED, SOFT, YELLOW
 
-INK = '#1b3349'
-SOFT = '#506879'
-PAPER = '#fffdf5'
-MINT = '#9ae3d3'
-RED = '#e04c35'
-YELLOW = '#ffcf54'
 CREDIT = '笔迹改编自 Google Quick, Draw!  ·  CC BY 4.0'
 SIZE = 520
 
@@ -22,19 +20,21 @@ def _board(count, clue):
     d = drawing.Draw(page)
     for y in range(81, 393, 24):
         for x in range(20, SIZE, 24):
-            d.ellipse((x, y, x + 2, y + 2), '#d6dedb')
+            d.ellipse((x, y, x + 2, y + 2), '#DBD4EF')
     d.line((21, 68, 499, 68), '#d2dfdb', 2)
     d.polygon([(17, 38), (170, 32), (167, 54), (19, 58)], YELLOW)
     label(d, (27, 33), '我画你猜', 33, INK, anchor='lm')
     if clue:
-        label(d, (184, 36), '换个画法', 21, RED, anchor='lm')
-    d.rounded_rectangle((383, 13, 497, 54), 21, INK)
-    label(d, (440, 32), f'{count} 个字', 23, PAPER)
-    d.rounded_rectangle((20, 392, 500, 445), 14, '#d5f4e9')
+        label(d, (184, 36), '换个画法', 21, SOFT, anchor='lm')
+    art.spark(d, 337, 35, 18, art.PURPLE, edge=INK)
+    art.spark(d, 305, 19, 9, RED)
+    art.sticker(d, (383, 11, 497, 54), YELLOW, radius=21, border=3)
+    label(d, (440, 32), f'{count} 个字', 23, INK)
+    art.sticker(d, (20, 392, 500, 445), MINT, radius=26, border=3)
     footer = clue or '直接发答案  ·  也能发「提示」「揭晓」'
     label(d, (260, 417), footer, min(25, 454 // len(footer)), INK)
     label(d, (260, 460), CREDIT, 15, SOFT, bold=False)
-    return page
+    return framed(page)
 
 
 def _strokes(drawing, center, size):
@@ -82,6 +82,8 @@ def question(drawing, count, clue=''):
         until = math.ceil(k * len(steps) / total)
         while i < until:
             nx, ny, lifted = steps[i]
+            nx += INSET
+            ny += INSET
             if not lifted:
                 pen.line((x, y, nx, ny), 128, 6)
             pen.ellipse((nx - 3, ny - 3, nx + 3, ny + 3), 128)
@@ -91,7 +93,7 @@ def question(drawing, count, clue=''):
         d = drawing_api.Draw(frame)
         if k < total:
             _pencil(d, x, y)
-        d.line((22, 68, 22 + round(476 * k / total), 68), 130, 4)
+        d.line((22 + INSET, 68 + INSET, 22 + INSET + round(476 * k / total), 68 + INSET), 130, 4)
         frames.append(frame)
     return gif(frames, [220] + [90] * (total - 2) + [2800])
 
@@ -102,21 +104,24 @@ def solution(drawings, answer, winner):
     ctx = _Ctx()
     page = image.new('RGB', (690, 344), PAPER)
     d = drawing.Draw(page)
-    if winner:
-        _draw_text(d, (26, 21), ctx.fit(winner, 26, 206, 'bold') + '  最先猜中！', 26, INK, 'bold')
-    else:
-        label(d, (27, 39), '揭晓啦！', 29, RED, anchor='lm')
     answer_text = f'「{answer}」'
-    w = ctx.width(answer_text, 36, 'bold')
-    d.rectangle((668 - w, 43, 664, 63), YELLOW)
-    label(d, (668, 35), answer_text, 36, INK, anchor='rm')
-    for i, art in enumerate(drawings):
+    size = min(33, 266 // len(answer_text))
+    w = int(ctx.width(answer_text, size, 'bold'))
+    art.sticker(d, (632 - w, 7, 663, 61), YELLOW, radius=26, border=3)
+    label(d, (648, 32), answer_text, size, INK, anchor='rm')
+    art.spark(d, 600 - w, 32, 18, art.PURPLE, edge=INK)
+    if winner:
+        _draw_text(d, (26, 18), ctx.fit(winner, 24, min(202, 407 - w), 'bold') + '  最先猜中！', 24, INK, 'bold')
+    else:
+        label(d, (27, 34), '揭晓啦！', 29, INK, anchor='lm')
+    for i, strokes in enumerate(drawings):
         x = 23 + i * 219
-        d.rounded_rectangle((x, 82, x + 205, 256), 18, ('#e1f7ef', '#feedd3', '#e5eefb')[i])
-        for stroke in _strokes(art, (x + 102, 169), 141):
+        art.sticker(d, (x, 77, x + 205, 251), ('#FFE0E0', '#DAFFF8', '#EAE3FF')[i], border=3)
+        for stroke in _strokes(strokes, (x + 102, 169), 141):
             d.line(stroke, INK, 4, joint='curve')
             for px, py in (stroke[0], stroke[-1]):
                 d.ellipse((px - 2, py - 2, px + 2, py + 2), INK)
-    label(d, (345, 288), '同一题，三种画法。发「再来一题」继续', 25, INK)
+    art.sticker(d, (89, 266, 601, 306), MINT, radius=20)
+    label(d, (345, 285), '同一题，三种画法。发「再来一题」继续', 22, INK)
     label(d, (345, 324), CREDIT, 16, SOFT, bold=False)
-    return png(page)
+    return png(framed(page))

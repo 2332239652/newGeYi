@@ -7,8 +7,8 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault('GEYI_DATA_DIR', tempfile.mkdtemp(prefix='geyi_search_'))
 
-from newGeYi.runtime import model_search
 from newGeYi.models import ModelResult
+from newGeYi.runtime import model_search
 from newGeYi.runtime.app import Runtime
 from newGeYi.tests.test_prompt_builder import make_msg
 

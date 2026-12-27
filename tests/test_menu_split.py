@@ -90,6 +90,23 @@ class MenuSplitTest(unittest.TestCase):
                     '删除回顾', '沉浸模式开', '沉浸状态', '设定角色', '旁白', '撤回旁白', '剧情摘要',
                     '主动私聊开/关', '主动私聊状态', '暂时安静', '恢复陪聊', '陪聊状态', '陪聊模式')
 
+    def test_standalone_games_never_enter_any_geyi_menu(self):
+        router = self._router(master=True, admin=True)
+        for card in (router._card_menu(None), router._card_private_menu(None), router._card_admin_menu(None)):
+            for name in ('一起玩', '猜画', '你画我猜', '帮我选', '弹珠'):
+                self.assertNotIn(name, card.text)
+                self.assertNotIn(name, str(card.sections))
+        for name in ('猜画菜单', '你画我猜', '帮我选菜单', '帮我选 红 蓝'):
+            self.assertIsNotNone(router.registry.match(name, is_group=True))
+
+    def test_private_menu_starts_with_daily_settings_then_story_workflow(self):
+        text = self._router()._cmd_private_menu(None)
+        sequence = ('【关系】', '【陪聊】', '【记忆】', '【篇章】', '共演状态', '新建剧情', '剧情篇章',
+                    '续接剧情', '剧情进度', '剧情分支', '删除回顾', '【沉浸】', '【旁白】')
+        positions = [text.index(item) for item in sequence]
+        self.assertEqual(sorted(positions), positions)
+        self.assertIn('回日常', text)
+
     def test_public_menu_has_no_private_only_commands(self):
         text = self._router()._cmd_menu(None)
         for word in ('今日额度', '新建剧情', '剧情回顾', '沉浸模式开', '设定角色', '旁白 ', '撤回旁白',

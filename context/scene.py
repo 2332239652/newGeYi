@@ -215,12 +215,25 @@ def is_fresh(brief: dict | None, ttl_seconds: float, now: float | None = None) -
     return ttl_seconds <= 0 or cutoff - ts <= ttl_seconds
 
 
+def can_read_memory(store, msg):
+    # 尚无可按时点回读的历史版本，队列跨过本轮时宁可省略新提炼出的整块。
+    limit = getattr(msg, 'memory_record_id', 0)
+    if not limit:
+        return True
+    try:
+        return int(store.get_setting('mem.cursor:' + msg.session.as_text()) or 0) <= limit
+    except (TypeError, ValueError):
+        return False
+
+
 def to_prompt(store, session_key: str, config: dict, now: float | None = None,
-              space_id: str | None = None) -> str:
+              space_id: str | None = None, source_limit: int = 0) -> str:
     """取有效纸条；传入L0冻结空间时必须精确匹配，不随当前剧情重归类。"""
     with _transaction(store):
         brief = get_brief(store, session_key)
         if not brief or not _matches(brief, _state(store, session_key)):
+            return ''
+        if source_limit and int(brief.get('covered_to') or 0) > source_limit:
             return ''
         if space_id is not None and str(brief.get('space_id', 'chat')) != str(space_id):
             return ''

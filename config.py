@@ -30,7 +30,7 @@ DATA_DIR_NAME = 'newGeYi'
 # 2026-10-30：上一轮发了 v2.6.0 但只改了 app.json，这里还留在 2.5.0，
 # 于是日志/「歌伊状态」全都是 v2.5.0，和 GitHub 上的 tag 对不上。
 # 现在启动时会主动比对两个版本号，不一致就打 warning（见 version_mismatch）。
-PLUGIN_VERSION = '2.27.4'
+PLUGIN_VERSION = '2.28.1'
 
 # 主动搭话的“无事可说不回复”标记（模型只需输出这一行即表示忽略）
 SKIP_ACTIVE = '【歌伊忽略】'
@@ -359,7 +359,7 @@ DEFAULT_CONFIG = {
     # immersion_enabled 关掉后，设定卡仍保留，但篇章按普通剧情处理（指令回「暂未开放」）。
     'immersion_enabled': True,
     # 沉浸篇章里要不要结算真实好感；关掉 = 整轮不评审、不加不扣（尺度仍按真实阶段）。
-    'immersion_affection_enabled': True,
+    'immersion_affection_enabled': False,
     # 沉浸篇章里加分按这个系数折算（日上限/递减/标签上限照旧；扣分不折算）。
     # 0.5 = 同样的互动只给日常的一半，避免靠剧情绕开日常聊天的升阶节奏。
     'immersion_affection_scale': 0.5,

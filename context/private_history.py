@@ -6,9 +6,13 @@ from ..models import IncomingMessage
 def recent_for_message(store, msg: IncomingMessage, limit: int) -> list[dict]:
     """先限定本轮上界再取最近几条，否则后来的消息会把前文挤出窗口。"""
     row_id = getattr(msg, 'history_row_id', 0)
-    if row_id:
-        return store.recent_turns(msg.session.as_text(), limit=limit, through_id=row_id)
-    return store.recent_turns(msg.session.as_text(), limit=limit)
+    space = getattr(msg, 'memory_space_id', '')
+    # 旧版 turns 每会话最多留 200 行。先在这批原文里分篇，再限制本次阅读量。
+    kwargs = {'through_id': row_id} if row_id else {}
+    rows = store.recent_turns(msg.session.as_text(), limit=max(limit, 200) if space else limit, **kwargs)
+    if not space:
+        return rows
+    return [r for r in rows if ((r.get('metadata') or {}).get('space_id') or 'chat') == space][-limit:] if limit else []
 
 
 def through_current(rows: list[dict], msg: IncomingMessage) -> list[dict]:

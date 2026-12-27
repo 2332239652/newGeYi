@@ -80,6 +80,35 @@ class RowParsingTest(unittest.TestCase):
 
 @needs_pillow
 class RendererTest(unittest.TestCase):
+    def test_pop_palette_and_compact_layout(self):
+        import io
+
+        from PIL import Image
+        ctx = card_renderer._Ctx()
+        entries = [Entry('歌伊状态'), Entry('今日用量')]
+        height = card_renderer._section_height
+        self.assertEqual(height(ctx, Section(entries=entries)), height(ctx, Section(entries=entries[:1])))
+        long = Entry('本群其他AI 添加 <QQ> <昵称> | 删除 <QQ> | 清空')
+        self.assertGreater(height(ctx, Section(entries=[entries[0], long])), height(ctx, Section(entries=entries)))
+        with Image.open(io.BytesIO(card_renderer.render(sample_card())[0])) as page:
+            colors = {rgb for _, rgb in page.getcolors(page.width * page.height)}
+            for color in ('FF6B6B', 'FFE66D', '4ECDC4', 'A78BFA', '1A1A1A'):
+                self.assertIn(tuple(bytes.fromhex(color)), colors)
+
+    def test_real_menus_fit_without_clipping(self):
+        import io
+
+        from PIL import Image
+
+        from newGeYi.tests.test_menu_split import MenuSplitTest
+        router = MenuSplitTest()._router(master=True, admin=True)
+        for menu_fn, cap in ((router._card_menu, 1), (router._card_private_menu, 2), (router._card_admin_menu, 2)):
+            card = menu_fn(None)
+            self.assertLessEqual(len(card_renderer._paginate(card_renderer._Ctx(), card)), cap)
+            for data in card_renderer.render(card):
+                with Image.open(io.BytesIO(data)) as page:
+                    self.assertLessEqual(page.height, card_renderer.MAX_PAGE_H)
+
     def test_renders_a_png_of_the_expected_width(self):
         pages = card_renderer.render(sample_card())
         self.assertEqual(1, len(pages))

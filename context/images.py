@@ -45,7 +45,7 @@ from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 
-from .qq_quotes import QuoteCache
+from .qq_quotes import QuoteCache, _visit
 try:
     from requests.adapters import HTTPAdapter
 except ImportError:  # 裁剪过的宿主（例如离线测试桩）可能没有 adapters 子模块
@@ -370,7 +370,7 @@ class ImageContext:
                 str(msg.sender_id or ''),
                 str(getattr(msg, 'sender_name', '') or ''),
                 refs,
-                self._clock(),
+                self._clock(), _visit(msg),
             ))
             if len(self._recent) > 200:      # 会话太多时清一点，别无限涨
                 self._recent.clear()
@@ -378,7 +378,7 @@ class ImageContext:
         # 收到就抓：QQ 图链 30 分钟就过期，等回复时再取基本已经死了
         self._prefetch(refs)
 
-    def remember_assistant(self, session_key: str, text: str) -> None:
+    def remember_assistant(self, session_key: str, text: str, source=None) -> None:
         """机器人自己发出图片（立绘/表情包）时，也记进最近可视图队列。
 
         这样群友追问「你刚才发的图是什么 / 刚才的立绘好看吗」时，她能像看到群友发的图一样，
@@ -391,7 +391,7 @@ class ImageContext:
             return
         with self._lock:
             bucket = self._recent.setdefault(session_key, deque(maxlen=RECENT_IMAGE_MESSAGES))
-            bucket.append(('assistant', '歌伊', refs, self._clock()))
+            bucket.append(('assistant', '歌伊', refs, self._clock(), _visit(source)))
             if len(self._recent) > 200:
                 self._recent.clear()
                 self._recent[session_key] = bucket
@@ -453,8 +453,8 @@ class ImageContext:
                 reach = fresh
             else:
                 return {'items': [], 'refs': [], 'total': 0, 'skipped': 0}
-            for sender_id, sender_name, refs, ts in reversed(bucket):   # 由近到远
-                if (now - ts) > reach:
+            for sender_id, sender_name, refs, ts, visit in reversed(bucket):   # 由近到远
+                if visit != _visit(msg) or (now - ts) > reach:
                     continue
                 for ref in refs:                                # 同一条消息内的多张按原顺序
                     _add(ref, sender_id, sender_name, ts)

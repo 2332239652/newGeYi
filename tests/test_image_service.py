@@ -10,6 +10,7 @@ import tempfile
 import time
 import types
 import unittest
+import uuid
 from contextlib import nullcontext
 
 _SCRATCH = tempfile.mkdtemp(prefix='geyi_image_service_tests_')
@@ -26,6 +27,9 @@ from newGeYi.runtime.image_service import ImageService, resolve_token  # noqa: E
 UID = '1000000002'
 MASTER = '1364901114'
 NOW = time.mktime((2026, 11, 22, 15, 0, 0, 0, 0, -1))
+
+GOOD_SEARCH = json.dumps({'visual_focus': ['自然表情与山路光线'],
+                          'search_terms': ['mountain', 'walking', 'smile', 'window']})
 
 GOOD_PLAN = json.dumps({
     'decline': False, 'decline_reason': '', 'outfit_ref': 'travel', 'outfit_note': '', 'rating': 'general',
@@ -60,12 +64,16 @@ class FakeStore:
 
 
 class FakeGateway:
-    def __init__(self, replies):
+    def __init__(self, replies, search_reply=GOOD_SEARCH):
         self.replies, self.requests = list(replies), []
+        self.search_reply = search_reply
 
     def chat(self, req, kind='chat', session_key=''):
         self.requests.append((req, kind))
-        reply = self.replies.pop(0) if self.replies else GOOD_PLAN
+        if '正在第一阶段分析画面与拟写搜索词' in req.messages[0]['content']:
+            reply = self.search_reply
+        else:
+            reply = self.replies.pop(0) if self.replies else GOOD_PLAN
         return reply if isinstance(reply, ModelResult) else ModelResult(ok=True, text=reply)
 
 
@@ -101,7 +109,8 @@ class HoldExecutor(SyncExecutor):
 
 class FakeRuntime:
     def __init__(self, **cfg):
-        self.config = {'image_gen_enabled': True, 'sponsor_tier1_ids': [UID], 'sponsor_tier2_ids': []}
+        self.config = {'image_gen_enabled': True, 'sponsor_tier1_ids': [UID], 'sponsor_tier2_ids': [],
+                       'private_active_enabled': True, 'private_enabled': True}
         self.config.update(cfg)
         self.store = FakeStore()
         self.gateway = FakeGateway([])
@@ -362,7 +371,7 @@ class ProcessTest(unittest.TestCase):
         self.assertNotIn('white long coat', req.prompt)
         self.assertTrue(req.prompt.startswith(prompt_writer.DEFAULT_ARTIST.split(',')[0]))
         self.assertIn('rating:general', req.prompt)
-        self.assertEqual('image_prompt', runtime.gateway.requests[0][1])
+        self.assertEqual(['image_prompt', 'image_prompt'], [kind for _, kind in runtime.gateway.requests])
         self.assertEqual(1, quota.used_this_week(runtime.store, UID))
 
     def test_success_combines_character_style_and_outfit_references_and_selects_model(self):
@@ -402,13 +411,13 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(1, len(runtime.tracked))
         self.assertIn('山路上回头微笑', runtime.tracked[0][1])
 
-    def test_group_image_mentions_requester_and_caps_stage(self):
+    def test_group_image_mentions_requester_and_ignores_private_stage(self):
         service, runtime, client, _ = self.run_request(group=True)
         self.assertTrue(runtime.replies[0].startswith('[CQ:at,qq=%s]' % UID))
-        system = runtime.gateway.requests[0][0].messages[1]['content']
-        self.assertIn('亲近（3/5）', system)                            # 私聊里是阶段 4（心动），群聊被封顶到 3
+        system = runtime.gateway.requests[1][0].messages[1]['content']
+        self.assertNotIn('3/5', system)                                  # 不再借用同一人的私聊关系阶段
         sit = service.build_situation({'msg': make_msg(group=True), 'uid': UID, 'request': 'x', 'mode': 'user', 'now': NOW})
-        self.assertLessEqual(sit.stage, 3)
+        self.assertEqual((2, ''), (sit.stage, sit.mood))
 
     def test_private_stage_comes_from_relationship(self):
         service, runtime, _ = make_service()
@@ -528,13 +537,20 @@ class AckWordingTest(unittest.TestCase):
 class SelfieContextTest(unittest.TestCase):
     """「歌伊自拍」：有上下文就顺着画（走写词模型），没有就画简单的房间自拍占位（不调写词模型）。"""
 
-    def selfie(self, turns=None, scene=None, group=False, uid=UID, mood_snapshot=None, **cfg):
+    def selfie(self, turns=None, scene=None, group=False, uid=UID, mood_snapshot=None, story_ledger=None, **cfg):
         service, runtime, client = make_service(**cfg)
         runtime.gateway = FakeGateway([GOOD_PLAN])
         runtime.store.turns = turns or []
         if scene:
             runtime.store.settings['scene:' + make_msg(uid, group).session.as_text()] = json.dumps(
                 {'text': scene, 'updated_at': time.time(), 'covered_to': 0, 'space_id': 'chat'})
+        if story_ledger is not None:
+            session_key = make_msg(uid, group).session.as_text()
+            space_id = 'story:' + str(uuid.uuid4())
+            runtime.store.settings['memory.space:' + session_key] = space_id
+            runtime.store.settings['scene.generation:' + session_key] = '2'
+            runtime.store.settings['story.ledger:' + session_key + ':' + space_id] = json.dumps(
+                story_ledger, ensure_ascii=False)
         if mood_snapshot:
             runtime.relationship = types.SimpleNamespace(snapshot=lambda u: mood_snapshot)
         service.request(make_msg(uid, group), svc.SELFIE_REQUEST)
@@ -567,20 +583,27 @@ class SelfieContextTest(unittest.TestCase):
         turns = [{'role': 'assistant', 'sender_id': '', 'content': '刚擦完窗台', 'metadata': {},
                   'created_at': time.time() - 600}]
         service, runtime, client = self.selfie(turns)
-        self.assertEqual(1, len(runtime.gateway.requests))                # 走了写词模型
-        self.assertIn('刚擦完窗台', runtime.gateway.requests[0][0].messages[1]['content'])
+        self.assertEqual(2, len(runtime.gateway.requests))                # 走了写词模型
+        self.assertIn('刚擦完窗台', runtime.gateway.requests[1][0].messages[1]['content'])
         self.assertIn('walking on a mountain trail', client.requests[0].prompt)   # 用的是模型写的画面
 
-    def test_scene_brief_is_context(self):
+    def test_story_ledger_is_context_for_story_space(self):
+        ledger = {'summary': '她在礼拜堂擦长椅', 'plan': '', 'threads': [], 'narrations': [],
+                  'scene': {'place': '礼拜堂', 'time': '傍晚', 'present': '两人'}, 'history': []}
+        service, runtime, client = self.selfie(story_ledger=ledger)
+        self.assertEqual(2, len(runtime.gateway.requests))
+        self.assertIn('礼拜堂', runtime.gateway.requests[1][0].messages[1]['content'])
+
+    def test_chat_scene_is_not_image_context(self):
         service, runtime, client = self.selfie(scene='场景：礼拜堂，傍晚；进行中：在擦长椅')
-        self.assertEqual(1, len(runtime.gateway.requests))
-        self.assertIn('在擦长椅', runtime.gateway.requests[0][0].messages[1]['content'])
+        self.assertEqual([], runtime.gateway.requests)
+        self.assertIn('church dormitory', client.requests[0].prompt)
 
     def test_explicit_scene_always_uses_writer_even_without_context(self):
         service, runtime, client = make_service()
         runtime.gateway = FakeGateway([GOOD_PLAN])
         service.request(make_msg(), '在花园里看书')
-        self.assertEqual(1, len(runtime.gateway.requests))
+        self.assertEqual(2, len(runtime.gateway.requests))
 
     def test_selfie_word_inside_request_counts_as_selfie(self):
         self.assertTrue(svc.is_selfie('来张自拍'))
@@ -655,7 +678,7 @@ class ProactiveTest(unittest.TestCase):
     def test_proactive_stays_general_even_at_stage5(self):
         service, runtime, client = self.make()
         service.maybe_proactive(make_msg(), '好想你', 5, now=NOW)
-        system = runtime.gateway.requests[0][0].messages[1]['content']
+        system = runtime.gateway.requests[1][0].messages[1]['content']
         self.assertIn('亲近（3/5）', system)                                # 封顶到阶段 3
         sit = service.build_situation({'msg': make_msg(), 'uid': UID, 'request': '', 'mode': 'proactive', 'now': NOW,
                                        'stage': 5, 'her_text': '好想你', 'seed_text': '猫'})
@@ -740,8 +763,8 @@ class IntegrationTest(unittest.TestCase):
                 req = client.requests[0]
                 self.assertTrue(req.prompt.startswith(STYLE_PRESETS[style] + ', rating:general, '))
                 if style == '2':
-                    self.assertIn('在窗边喝茶', runtime.gateway.requests[0][0].messages[-1]['content'])
-                    self.assertNotIn('２ 在窗边喝茶', runtime.gateway.requests[0][0].messages[-1]['content'])
+                    self.assertIn('在窗边喝茶', runtime.gateway.requests[1][0].messages[-1]['content'])
+                    self.assertNotIn('２ 在窗边喝茶', runtime.gateway.requests[1][0].messages[-1]['content'])
                 else:
                     self.assertEqual([], runtime.gateway.requests)
 

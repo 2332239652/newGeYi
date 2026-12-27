@@ -162,6 +162,18 @@ class EpisodeStoreTest(unittest.TestCase):
         self.apply(new, changes=[self.commitment(new, id=cid, version=1)])
         self.assertEqual('open', self.episodes.list_for_user(SESSION, UID)['commitments'][0]['status'])
 
+    def test_unrelated_result_and_second_request_cannot_close(self):
+        rows = self.pair()
+        cid = self.apply(rows, changes=[self.commitment(rows)])['commitments'][0]
+        other = [self.append('user', '包裹收到，完成了')]
+        with self.assertRaises(ValueError):
+            wrong = self.commitment(other, id=cid, version=1, status='fulfilled', result='包裹收到')
+            self.apply(other, changes=[wrong])
+        more = [self.append('user', '另外再烤面包吧'), self.append('assistant', '我答应你，后天烤面包')]
+        with self.assertRaises(ValueError):
+            self.apply(more, changes=[self.commitment(more, content='后天烤面包', supersedes_id=cid)])
+        self.assertEqual('open', self.episodes.list_for_user(SESSION, UID)['commitments'][0]['status'])
+
     def test_ordinary_fulfillment_requires_user_confirmation(self):
         rows = self.pair()
         cid = self.apply(rows, changes=[self.commitment(rows)])['commitments'][0]

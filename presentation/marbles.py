@@ -4,13 +4,14 @@ from __future__ import annotations
 import math
 import random
 
+from . import pop_art as art
 from .card_renderer import _Ctx, _draw_text, _pil
-from .play_art import gif, indexed, label
+from .play_art import INSET, gif, indexed, label
+from .play_art import frame as framed
+from .pop_art import INK
+from .pop_art import PAPER as CREAM
 
-INK = '#182943'
-CREAM = '#fffbef'
-MINT = '#8cf3cc'
-COLORS = ('#ff896a', '#6adeca', '#ffd35a', '#a7a0ff', '#67caff')
+COLORS = (*art.COLORS, '#7DBEFF')
 GOAL = 408
 LEFT, RIGHT = 26, 352
 R = 14
@@ -65,15 +66,19 @@ def race(count, rng=random):
 
 def _board(options):
     im, drawing, _ = _pil()
-    image = im.new('RGB', (592, 518), INK)
+    image = im.new('RGB', (592, 518), CREAM)
     d = drawing.Draw(image)
-    label(d, (24, 31), '弹珠帮我选', 31, CREAM, anchor='lm')
-    label(d, (567, 32), '先冲线的赢', 23, MINT, anchor='rm')
-    d.rounded_rectangle((18, 66, 360, 445), 20, '#365171')
-    d.rounded_rectangle((25, 72, 353, 438), 16, '#233854')
+    d.polygon([(22, 40), (188, 30), (185, 50), (23, 55)], art.CYAN)
+    label(d, (24, 30), '弹珠帮我选', 31, INK, anchor='lm')
+    art.spark(d, 214, 28, 18, art.PURPLE, edge=INK)
+    art.spark(d, 244, 16, 9, art.RED)
+    art.sticker(d, (412, 5, 571, 52), art.YELLOW, radius=24)
+    label(d, (492, 27), '先冲线的赢', 22, INK)
+    art.sticker(d, (18, 66, 360, 445), art.PURPLE, radius=20, border=3)
+    d.rounded_rectangle((25, 72, 353, 438), 16, '#F3EEFF', INK, 2)
     for x, y in PEGS:
         d.ellipse((x - 8, y - 5, x + 8, y + 11), INK)
-        d.ellipse((x - 7, y - 7, x + 7, y + 7), '#90adc1')
+        d.ellipse((x - 7, y - 7, x + 7, y + 7), art.CYAN if y % 2 else art.RED, INK, 2)
         d.ellipse((x - 4, y - 5, x + 1, y), CREAM)
     for i in range(32):
         for j in range(2):
@@ -81,7 +86,7 @@ def _board(options):
             d.rectangle((x, y, x + 9, y + 9), CREAM if (i + j) % 2 else INK)
     for i, option in enumerate(options):
         y = 253 + (i - (len(options) - 1) / 2) * 76
-        d.rounded_rectangle((375, y - 32, 573, y + 32), 14, COLORS[i])
+        art.sticker(d, (375, y - 32, 573, y + 32), COLORS[i], radius=14, border=3)
         label(d, (397, y - 2), str(i + 1), 20, INK)
         d.line((415, y - 17, 415, y + 17), INK, 2)
         ctx = _Ctx()
@@ -106,8 +111,9 @@ def movie(options, winner, route):
     board = _board(options)
     bottom = board.copy()
     d = drawing.Draw(bottom)
-    label(d, (296, 478), '看好自己的号码！', 26, CREAM)
-    canvas = indexed(bottom, (*COLORS, INK, CREAM))
+    art.sticker(d, (18, 457, 573, 508), art.CYAN, radius=25, border=3)
+    label(d, (296, 480), '看好自己的号码！', 25, INK)
+    canvas = indexed(framed(bottom), (*COLORS, INK, CREAM))
     font = _font('bold', 18)
     frames = []
     steps = 54
@@ -116,18 +122,18 @@ def movie(options, winner, route):
         d = drawing.Draw(frame)
         positions = route[round((len(route) - 1) * k / (steps - 1))]
         for i, (x, y) in enumerate(positions):
-            _ball(d, x, y, i, font)
+            _ball(d, x + INSET, y + INSET, i, font)
         frames.append(frame)
     d = drawing.Draw(board)
-    d.rounded_rectangle((18, 454, 573, 505), 16, COLORS[winner])
+    art.sticker(d, (18, 457, 573, 508), COLORS[winner], radius=25, border=3)
     text = f'就它了！  {options[winner]}'
     ctx = _Ctx()
     width = ctx.width(text, 29, 'bold')
     _draw_text(d, ((592 - width) / 2, 458), text, 29, INK, 'bold')
     for i, (x, y) in enumerate(route[-1]):
         if i == winner:
-            d.ellipse((x - 21, y - 21, x + 21, y + 21), outline=CREAM, width=3)
-        d.ellipse((x - R, y - R, x + R, y + R), COLORS[i])
+            d.ellipse((x - 21, y - 21, x + 21, y + 21), outline=INK, width=3)
+        d.ellipse((x - R, y - R, x + R, y + R), COLORS[i], INK, 2)
         label(d, (x, y - 1), str(i + 1), 18, INK)
-    frames.append(board.quantize(colors=256, method=2))
+    frames.append(framed(board).quantize(colors=256, method=0))
     return gif(frames, [650] + [70] * (steps - 2) + [310, 3600])

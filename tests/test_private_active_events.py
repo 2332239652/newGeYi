@@ -529,12 +529,14 @@ class StageUpEventsTest(RelationBase):
             self.assertEqual(target, rel.flags.get('stage_up_cue'))                      # 下一轮演「关系近了一步」
             del session
 
-    def test_a_stuck_event_completes_by_itself_after_the_timeout_instead_of_blocking_forever(self):
+    def test_a_stuck_event_requires_evidence_after_timeout(self):
         self.put(stage=1)
         self.turn(self.at(0))
         for k in range(self.params.event_timeout_turns):
             self.svc.mark_event_attempt(UID, self.at(0, k))
         out = self.turn(self.at(2), {'delta': 1})
+        self.assertEqual(1, out['stage'])
+        out = self.turn(self.at(3), {'delta': 1, 'event_done': True}, text='约好的事我做到了')
         self.assertEqual(2, out['stage'])
 
     def test_a_player_who_is_rude_while_the_event_waits_does_not_get_it_for_free(self):

@@ -64,7 +64,7 @@ class PlayTest(unittest.TestCase):
     def test_play_menus(self):
         self.assertTrue(self.send('歌伊菜单 文字'))
         for name in ('猜画菜单', '帮我选菜单'):
-            self.assertIn(name, self.rt.reply.call_args.args[1])
+            self.assertNotIn(name, self.rt.reply.call_args.args[1])
         for name in ('帮我选', '弹珠菜单', '帮我选菜单 文字'):
             self.assertTrue(self.send(name))
             for hint in ('帮我选 火锅 烤肉 寿司', '回复', '2 到 5'):
@@ -179,6 +179,9 @@ class PlayTest(unittest.TestCase):
             path = Path(content.split('file:///')[1][:-1])
             with Image.open(path) as image:
                 self.assertEqual(kind, image.format)
+                # 所有玩法都有渐变外框，左上和右下不能退回纯色画布。
+                rgb = image.convert('RGB')
+                self.assertNotEqual(rgb.getpixel((2, 2)), rgb.getpixel((rgb.width - 3, rgb.height - 3)))
                 if kind == 'GIF':
                     self.assertGreater(image.n_frames, 20)
                     image.seek(image.n_frames - 1)

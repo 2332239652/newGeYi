@@ -130,6 +130,27 @@ class ImmersionCommandsTest(unittest.TestCase):
         self.assertTrue(self.router.try_handle(msg), text)
         return self.replies[-1]
 
+    def test_branch_freezes_progress_without_leaking_back(self):
+        self.run_cmd('开始共演 雾港')
+        self.run_cmd('设定角色 领航员')
+        self.run_cmd('剧情进度 物品 黄铜钥匙')
+        self.assertIn('雾港', self.run_cmd('我的状态'))
+        self.assertIn('分支到 2', self.run_cmd('从这里分支 风暴'))
+        self.assertIn('黄铜钥匙', self.run_cmd('剧情进度'))
+        self.assertIn('领航员', self.run_cmd('沉浸状态'))
+        self.run_cmd('剧情进度 物品 钥匙已交出')
+        self.run_cmd('回日常')
+        self.assertEqual('chat', current_space(self.store, self.key))
+        self.run_cmd('续接剧情1')
+        self.assertIn('黄铜钥匙', self.run_cmd('剧情进度'))
+        self.assertNotIn('交出', self.run_cmd('剧情进度'))
+
+    def test_malformed_directory_is_never_overwritten(self):
+        self.store.set_setting('memory.stories:' + self.key, '[null]')
+        for cmd in ('新建剧情 新篇', '沉浸开', '续接剧情1'):
+            self.assertIn('已保留原记录', self.run_cmd(cmd))
+        self.assertEqual('[null]', self.store.get_setting('memory.stories:' + self.key))
+
     def test_open_creates_story_with_card_and_marks_chapter_list(self):
         out = self.run_cmd('沉浸模式开 海边的约定')
         self.assertIn('已进入沉浸模式', out)
@@ -311,6 +332,11 @@ class ImmersionRelationshipTest(_RuntimeCase):
         rel = self.svc.load(self.uid)
         self.assertIsNone(rel.flags.get('stage_up_cue'))
         self.assertEqual(int(rel.flags.get('event_turns') or 0), 1)
+
+    def test_story_mood_does_not_change_daily_mood(self):
+        verdict = dict(self.v(2, 'care', 1), mood='开心')
+        self.turn('把这份礼物送给你吧', verdict, immersion=True)
+        self.assertFalse(self.svc.load(self.uid).mood)
 
     def test_gain_is_scaled_but_still_positive(self):
         a, b = self.uid, str(int(self.uid) + 1)

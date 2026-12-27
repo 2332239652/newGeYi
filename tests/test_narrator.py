@@ -542,7 +542,7 @@ class SummaryTest(ServiceBase):
         self.assertGreater(ledger['covered_seq'], 0)
         sent = self.gateway.calls[-1][0].messages[1]['content']
         self.assertIn('玩家第0句', sent)
-        self.assertEqual(self.gateway.calls[-1][1], 'narrator')
+        self.assertEqual(self.gateway.calls[-1][1], 'scene')
         self.assertFalse(self.svc.summarize(self.key, self.space))           # 没有新内容：不再调用
 
     def test_summary_is_not_written_if_its_narration_was_retracted_meanwhile(self):
@@ -579,7 +579,7 @@ class SummaryTest(ServiceBase):
         self.talk(14)                                                        # 28 句 > CATCH_UP_TURNS
         self.gateway.replies = ['【已发生】聊了很多，摘要在旁白之前补了一次，所以不会落后太多。', reply_json(), '']
         self.run_job(direction='继续往前', replies=None)
-        self.assertEqual(self.gateway.calls[-3][1], 'narrator')              # 先补摘要，再写旁白，再后台摘要
+        self.assertEqual([c[1] for c in self.gateway.calls[-3:]], ['scene', 'narrator', 'scene'])
         self.assertIn('聊了很多', self.ledger()['summary'])
 
 
@@ -733,7 +733,8 @@ class IntegrationTest(unittest.TestCase):
         self.rt.store.add_turn(self.key, 'user', '走吧', self.uid, 'x', metadata={'space_id': self.space})
         pause_story(self.rt.store, self.key)
         recap = rc.get_recap(self.rt.store, self.key, self.space)
-        self.assertEqual(recap['status'], 'ready')
+        # 账本摘要还没覆盖刚发生的那句对话：先标“整理中”，后台补完才就绪
+        self.assertEqual(recap['status'], 'partial')
         self.assertIn('两人乘运麦车去了镜湖', recap['summary'])
 
     def test_forget_me_clears_ledger_and_quota(self):

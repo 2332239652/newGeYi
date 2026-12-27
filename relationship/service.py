@@ -46,6 +46,26 @@ _EVENT_BLOCKED_TAGS = BAD_TAGS | {'overstep', 'judge_fail'}
 STAGE_UP_HINT_SECONDS = 24 * 3600
 
 
+def _declines_event(text):
+    return any(word in text for word in ('暂停', '先停', '先别说', '别再说', '换个话题', '不想继续', '到此为止'))
+
+
+def _visible_event(flags, text='', *, commit=False):
+    event = str(flags.get('pending_event') or '')
+    if not event:
+        return ''
+    if _declines_event(text):
+        if commit:
+            flags['paused_relation_event'] = event
+        return ''
+    if flags.get('paused_relation_event') == event:
+        if text.strip(' 。！!') not in ('继续羁绊', '继续聊刚才的事', '继续刚才的小事'):
+            return ''
+        if commit:
+            flags.pop('paused_relation_event', None)
+    return event
+
+
 def _merge_notes(*parts) -> str:
     """合并评审 note 与状态机写回的限流 note（去空、去重、按顺序用空格连起来）。
 
@@ -77,7 +97,7 @@ MILD_REACTION = (
 
 
 def _thunder_before_messages(rel: Relation, messages, fallback_at: float) -> float:
-    if not rel.thunder_pending:
+    if not rel.thunder_pending or not _visible_event(rel.flags):
         return 0.0
     disclosed_at = float(rel.flags.get('event_F_disclosed_at') or 0)
     if disclosed_at and all((item.received_at or fallback_at) > disclosed_at for item in messages):
@@ -244,7 +264,10 @@ class RelationshipService:
     # ==================== prompt 注入 ====================
     def pending_thunder_for(self, msg: IncomingMessage) -> bool:
         try:
-            return self.active_for(msg) and self.load(msg.sender_id).thunder_pending
+            if not self.active_for(msg):
+                return False
+            rel = self.load(msg.sender_id)
+            return bool(rel.thunder_pending and _visible_event(rel.flags, msg.text or ''))
         except Exception:  # noqa: BLE001 - 关系查询失败时沿用一般提示
             logger.exception('读取雷声事件状态失败')
             return False
@@ -273,7 +296,7 @@ class RelationshipService:
             with self._lock_for(msg.sender_id), self.store.transaction():
                 rel = self.load(msg.sender_id)
                 mood = rel.mood if rel.mood_until > now else ''
-                event = str(rel.flags.get('pending_event') or '')
+                event = _visible_event(rel.flags, msg.text or '')
                 dirty = False
                 if event:
                     rel.flags['event_turns'] = int(rel.flags.get('event_turns') or 0) + 1
@@ -320,12 +343,11 @@ class RelationshipService:
                 # （沉浸里超前不扣分，歌伊靠关系块里的转场指引自己处理）。
                 with self._lock_for(msg.sender_id), self.store.transaction():
                     rel = self.load(msg.sender_id)
-                    mood = rel.mood if rel.mood_until > now else ''
-                return build_relation_block(rel.stage, mood, immersion=True)
+                return build_relation_block(rel.stage, '', immersion=True)
             with self._lock_for(msg.sender_id), self.store.transaction():
                 rel = self.load(msg.sender_id)
                 mood = rel.mood if rel.mood_until > now else ''
-                event = str(rel.flags.get('pending_event') or '')
+                event = _visible_event(rel.flags, msg.text or '')
                 # 预览不消耗一次性状态：刚升级的 cue 只读展示，等真正说话时才清掉
                 stage_up = ''
                 cue_stage = int(rel.flags.get('stage_up_cue') or 0)
@@ -405,9 +427,11 @@ class RelationshipService:
                     self._topic_for(rel, now)
                     changed = True
                     topic_shown = True
-                if rel.flags.get('pending_event'):
+                paused = rel.flags.get('paused_relation_event')
+                if _visible_event(rel.flags, msg.text or '', commit=True):
                     rel.flags['event_turns'] = int(rel.flags.get('event_turns') or 0) + 1
                     changed = True
+                changed |= paused != rel.flags.get('paused_relation_event')
                 if cue == rel.stage:
                     rel.flags.pop('stage_up_cue', None)
                     changed = True
@@ -551,7 +575,8 @@ class RelationshipService:
                 return
             sources = msg.coalesced_messages or (msg,)
             thunder_disclosed_at = _thunder_before_messages(rel, sources, interaction_at)
-            if not immersion and rel.thunder_pending and not rel.flags.get('event_F_disclosed_at'):   # 沉浸篇章里事件暂停
+            if (not immersion and rel.thunder_pending and not rel.flags.get('event_F_disclosed_at')
+                    and _visible_event(rel.flags, msg.text or '')):
                 excerpt = thunder_disclosure_excerpt(reply_text)
                 if excerpt:
                     rel.flags['event_F_disclosure'] = excerpt
@@ -597,7 +622,7 @@ class RelationshipService:
         now = time.time() if now is None else now
         p = self.params()
         shadow = self.shadow()
-        imm_scoring = immersion and bool(self.config.get('immersion_affection_enabled', True))
+        imm_scoring = immersion and bool(self.config.get('immersion_affection_enabled', False))
         imm_scale = max(0.0, min(1.0, float(self.config.get('immersion_affection_scale', 0.5) or 0)))
         with self._lock_for(uid), self.store.transaction():
             current = self.store.forget_generation('relationship', uid)
@@ -632,7 +657,7 @@ class RelationshipService:
                          window_seconds=float(self.config.get('galgame_repeat_window_seconds', 1800) or 0),
                          now=now)
         hijack = is_narration_hijack(user_text) and not immersion
-        pending_for_judge = '' if immersion else str(rel.flags.get('pending_event') or '')
+        pending_for_judge = '' if immersion else _visible_event(rel.flags, user_text)
         if pending_for_judge == THUNDER_EVENT and not (
                 rel.thunder_pending and thunder_disclosed_at
                 and thunder_disclosed_at == rel.flags.get('event_F_disclosed_at')):
@@ -640,7 +665,8 @@ class RelationshipService:
         thunder_response = pending_for_judge == THUNDER_EVENT and not is_trivial(user_text, 1)
         verdict = None
         if immersion and not imm_scoring:
-            trivial = True                       # 沉浸好感结算关闭：不评审、不结算
+            return {'delta_raw': 0, 'applied': 0, 'tag': 'neutral', 'stage': rel.stage,
+                    'affection': rel.affection, 'shadow': shadow}
         if not spam and not hijack and (not trivial or thunder_response):
             if judge is not None:
                 verdict = judge(rel, recent_lines, user_text, reply_text, pending_for_judge)
@@ -664,8 +690,6 @@ class RelationshipService:
                              window_seconds=float(self.config.get('galgame_repeat_window_seconds', 1800) or 0),
                              now=now)
             hijack = is_narration_hijack(user_text) and not immersion
-            if immersion and not imm_scoring:
-                trivial = True
 
             thunder_pending = rel.thunder_pending
             raw, tag, level, note = 0, 'neutral', 0, ''
@@ -728,13 +752,13 @@ class RelationshipService:
                 # 评审和状态机的备注都保留在日志里。
                 note = _merge_notes(note, out.note)
                 total.event_started = out.event_started
-                if not trivial and verdict and verdict.get('mood'):
+                if not immersion and not trivial and verdict and verdict.get('mood'):
                     rel.mood, rel.mood_until = verdict['mood'], now + MOOD_HOURS * 3600
-                # 羁绊事件：评审确认演完，或者超时自动完成（防止卡死）
-                pending = str(rel.flags.get('pending_event') or '')
+                # 次数不能代替用户确认。暂停优先于评审，避免把沉默和转移话题当成完成。
+                pending = '' if immersion else _visible_event(rel.flags, user_text, commit=True)
                 event_done = False
-                if immersion:
-                    pass                    # 沉浸篇章里事件暂停，既不推进也不超时
+                if not pending or pending != pending_for_judge or not verdict or verdict.get('event_deferred'):
+                    pass
                 elif pending == THUNDER_EVENT:
                     # 只计算披露后的有效互动。入队快照避免先前排队的互动挪用未来披露或轮数。
                     if (thunder_response and rel.thunder_pending and verdict
@@ -745,13 +769,11 @@ class RelationshipService:
                             and not verdict.get('event_deferred')):
                         turns_done = int(rel.flags.get('event_F_response_turns') or 0) + 1
                         rel.flags['event_F_response_turns'] = turns_done
-                        event_done = verdict.get('event_done') or turns_done >= p.event_timeout_turns
+                        event_done = verdict.get('event_done')
                 elif pending:
                     turns_done = int(rel.flags.get('event_turns') or 0)
-                    # 超时兜底只在"这一轮是正常互动"时才放行。
-                    timeout_ok = (turns_done >= p.event_timeout_turns and not spam and not hijack
-                                  and tag not in _EVENT_BLOCKED_TAGS)
-                    event_done = (verdict and verdict.get('event_done') and turns_done >= 1) or timeout_ok
+                    event_done = (verdict.get('event_done') and turns_done >= 1 and not spam and not hijack
+                                  and tag not in _EVENT_BLOCKED_TAGS and not trivial)
                     if not event_done and turns_done >= p.event_timeout_turns:
                         note = _merge_notes(note, 'event_timeout_blocked')
                 if event_done:
@@ -958,7 +980,7 @@ class RelationshipService:
                 flags = json.loads(raw_flags or '{}')
             except (TypeError, ValueError):
                 flags = {}
-            pending = str(flags.get('pending_event') or '')
+            pending = _visible_event(flags)
             if stage >= int(min_stage) or (pending and stage + 1 >= int(min_event_target)):
                 out.append((str(uid), stage, bool(pending)))
         return out
@@ -968,7 +990,7 @@ class RelationshipService:
         rel = self.load(uid)
         return {
             'stage': rel.stage,
-            'pending_event': str(rel.flags.get('pending_event') or ''),
+            'pending_event': _visible_event(rel.flags),
             'event_turns': int(rel.flags.get('event_turns') or 0),
             'event_started_at': float(rel.flags.get('event_started_at') or 0),
             'event_attempts': int(rel.flags.get('pa_event_attempts') or 0),

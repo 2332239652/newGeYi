@@ -320,6 +320,9 @@ class FakeGateway:
 
     def chat(self, req, kind='chat', session_key=''):
         self.requests.append((req, kind))
+        if '正在第一阶段分析画面与拟写搜索词' in req.messages[0]['content']:
+            return ModelResult(ok=True, text=json.dumps({'visual_focus': ['柔和窗光与自然表情'],
+                                                         'search_terms': ['window', 'looking at viewer']}))
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
@@ -339,7 +342,7 @@ class WriterTest(unittest.TestCase):
         plan, trace = pw.PromptWriter(gw).write(self.sit)
         self.assertEqual('standard', plan.outfit_ref)
         self.assertEqual([(1, 'ok')], trace)
-        self.assertEqual('image_prompt', gw.requests[0][1])
+        self.assertEqual(['image_prompt', 'image_prompt'], [kind for _, kind in gw.requests])
 
     def test_retry_with_reason_then_ok(self):
         bad = dict(GOOD, prompt='1girl, nude')
@@ -347,7 +350,7 @@ class WriterTest(unittest.TestCase):
         plan, trace = pw.PromptWriter(gw).write(self.sit)
         self.assertIsNotNone(plan)
         self.assertEqual(2, len(trace))
-        self.assertIn('不允许', gw.requests[1][0].messages[1]['content'])
+        self.assertIn('不允许', gw.requests[2][0].messages[1]['content'])
 
     def test_non_json_then_give_up(self):
         plan, trace = pw.PromptWriter(FakeGateway(['随便说说', 'still no json'])).write(self.sit)
@@ -373,9 +376,9 @@ class WriterTest(unittest.TestCase):
             Situation(request='在湖边散步，微笑着看向镜头'), locked_outfit=True, model='nai-diffusion-5-full',
         )
         self.assertIsNone(plan)
-        self.assertEqual(1, len(gw.requests))
+        self.assertEqual(2, len(gw.requests))
         self.assertIn('婉拒', trace[0][1])
-        system = gw.requests[0][0].messages[0]['content']
+        system = gw.requests[1][0].messages[0]['content']
         self.assertIn('不得因“没有换装依据”或换装本身而婉拒', system)
         self.assertIn('用户写在【对方点名想看的画面】中的动作、表情、地点、镜头和构图要求都要保留', system)
 

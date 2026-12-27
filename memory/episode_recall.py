@@ -80,6 +80,10 @@ def render_episodes(known, config, query, score, private, max_chars, max_events,
     resident = []
     if enabled:
         resident = _resident_rows(known, caps)
+        # 点名事项可以取代次新的常驻项，给关注的旧约定留出位置。
+        if sum(k == 'commitments' for k, _ in resident) >= caps['commitments'] > 0:
+            if any(score(r) for r in known['commitments']):
+                resident.pop(max(i for i, (k, _) in enumerate(resident) if k == 'commitments'))
     for field, row in resident:
         label, text = _episode_line(field, row)
         limit = max(20, int(res_chars or 200))

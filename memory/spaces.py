@@ -54,7 +54,7 @@ def list_stories(store, session_key: str) -> list[dict]:
     if not isinstance(rows, list):
         return []
     return [dict(row) for row in rows if isinstance(row, dict)
-            and str(row.get('space_id', '')).startswith('story:')]
+            and isinstance(row.get('space_id'), str) and row['space_id'].startswith('story:')]
 
 
 def space_boundary(store, session_key: str, space_id: str | None = None) -> dict:
@@ -87,15 +87,24 @@ def exploration_enabled(store, session_key: str) -> bool:
 
     新键优先；没写过就按老状态推导（见 `_derive_exploration`）。读值公式只此一处。
     """
-    value = store.get_setting(EXPLORATION_PREFIX + session_key)
+    space = current_space(store, session_key)
+    value = store.get_setting(_lore_key(session_key, space))
+    if value is None and space != 'chat':
+        value = store.get_setting(EXPLORATION_PREFIX + session_key)
     if value is None:
         return _derive_exploration(store, session_key)
     return str(value).strip() in ('1', 'on', 'true', 'True')
 
 
+def _lore_key(session_key, space):
+    if space == 'chat':
+        return EXPLORATION_PREFIX + session_key
+    return 'memory.chapter_lore:' + session_key + ':' + space
+
+
 def set_exploration(store, session_key: str, enabled: bool) -> None:
     """写「剧情模式」开关；不建篇章、不暂停、不碰设定卡。"""
-    store.set_setting(EXPLORATION_PREFIX + session_key, '1' if enabled else '')
+    store.set_setting(_lore_key(session_key, current_space(store, session_key)), '1' if enabled else '')
 
 
 def _carded(store, session_key: str, space_id: str) -> bool:
@@ -119,9 +128,9 @@ def ensure_exploration_space(store, session_key: str) -> str:
     """
     with store.transaction() as conn:
         if store.get_setting(EXPLORATION_PREFIX + session_key) is None:
-            set_exploration(store, session_key, _derive_exploration(store, session_key))
+            store.set_setting(EXPLORATION_PREFIX + session_key, '1' if _derive_exploration(store, session_key) else '')
         space = current_space(store, session_key)
-        if space.startswith('story:') and not _carded(store, session_key, space):
+        if space.startswith('story:') and (':group:' in session_key or not _carded(store, session_key, space)):
             _switch(store, conn, session_key, 'chat', recap=False)
         return current_space(store, session_key)
 
@@ -139,6 +148,11 @@ def _switch(store, conn, session_key: str, space_id: str, recap: bool = True) ->
         ).fetchone()[0]),
         'ts': int(time.time()),
     }
+    if space_id.startswith('story:') and store.get_setting(_lore_key(session_key, space_id)) is None:
+        daily = store.get_setting(EXPLORATION_PREFIX + session_key)
+        if daily is None:
+            daily = '1' if _derive_exploration(store, session_key) else ''
+        store.set_setting(_lore_key(session_key, space_id), daily)
     store.set_setting(SPACE_PREFIX + session_key, space_id)
     if space_id.startswith('story:'):
         store.set_setting('memory.last_story:' + session_key, space_id)
@@ -157,6 +171,9 @@ def _switch(store, conn, session_key: str, space_id: str, recap: bool = True) ->
 
 
 def _new_story(store, conn, session_key: str, title: str) -> str:
+    from .chapter_files import valid_directory
+    if not valid_directory(store, session_key):
+        raise ValueError('存档目录异常，已保留原记录')
     rows = list_stories(store, session_key)
     space_id = 'story:' + str(uuid.uuid4())
     rows.append({'space_id': space_id, 'title': str(title or '').strip()[:80] or f'篇章 {len(rows) + 1}',
@@ -183,6 +200,9 @@ def resume_story(store, session_key: str, selector: str = '') -> str:
     无参时续接最近的带卡篇章；旧的无卡篇章须明确选择。
     """
     with store.transaction() as conn:
+        from .chapter_files import valid_directory
+        if not valid_directory(store, session_key):
+            raise ValueError('存档目录异常，已保留原记录')
         rows = list_stories(store, session_key)
         value = str(selector or '').strip()
         if not rows:

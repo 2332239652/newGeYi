@@ -54,7 +54,7 @@ class V5PromptTest(unittest.TestCase):
                 rt.gateway = FakeGateway([json.dumps(plan)])
                 ask = '全身，手拿面具，保留胶片颗粒'
                 svc.request(say(''), ask)
-                llm, kind = rt.gateway.requests[0]
+                llm, kind = rt.gateway.requests[1]
                 self.assertEqual('image_prompt', kind)
                 self.assertIn('一个清楚、可见的主动作', llm.messages[0]['content'])
                 self.assertIn('无局部要求就两项留空', llm.messages[0]['content'])
@@ -157,13 +157,13 @@ class V5PromptTest(unittest.TestCase):
             Situation(request='在湖边散步，微笑着看向镜头'), model=MODEL_V5_FULL, locked_outfit=True,
         )
         self.assertIsNone(plan)
-        self.assertEqual(1, len(writer.gateway.requests))
+        self.assertEqual(2, len(writer.gateway.requests))
         self.assertIn('婉拒', trace[-1][1])
 
     def test_v45_writer_does_not_receive_new_scene_rules(self):
         svc, rt, client = make_service(image_gen_model=MODEL_V45_FULL)
         svc.request(say(''), '在水边看书')
-        llm, kind = rt.gateway.requests[0]
+        llm, kind = rt.gateway.requests[1]
         self.assertEqual('image_prompt', kind)
         self.assertNotIn('【V5 场景写法】', llm.messages[0]['content'])
         self.assertEqual(MODEL_V45_FULL, client.requests[0].model)
@@ -192,7 +192,7 @@ class V5PromptTest(unittest.TestCase):
 
         svc, rt, _ = make_service(image_gen_model=MODEL_V5_FULL)
         svc.request(say(''), '放下书，微笑')
-        req, kind = rt.gateway.requests[0]
+        req, kind = rt.gateway.requests[1]
         self.assertEqual('image_prompt', kind)
         self.assertEqual('max', req.thinking_effort)
         self.assertEqual(6000, req.max_tokens)

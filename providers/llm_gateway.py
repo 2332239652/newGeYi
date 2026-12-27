@@ -34,7 +34,7 @@ import requests
 
 from ..models import ModelRequest, ModelResult
 from ..storage.database import SQLiteStore
-from . import metered_request, personal_route, request_thinking, usage_probe
+from . import lane_slots, metered_request, personal_route, request_thinking, usage_probe
 from .anthropic_body import convert_messages
 
 # 错误码分类搬到了 fault_policy：这里重新导出，旧导入路径与测试继续可用。
@@ -248,7 +248,7 @@ class LLMGateway:
         self.store = store
         self.config = config
         self._settings_namespace = str(settings_namespace or '').strip('.')
-        self._semaphore = threading.Semaphore(int(config.get('global_concurrency', 4)))
+        self._semaphore = lane_slots.LaneSlots(int(config.get('global_concurrency', 4)))
         self._local = threading.local()
         self._lock = threading.RLock()
         self._pairs: list[tuple[Provider, ProviderState]] = []
@@ -1034,8 +1034,7 @@ class LLMGateway:
         url, body = self._build_request_body(provider, req)
         remaining = deadline - time.monotonic() if deadline else None
         semaphore = self._semaphore
-        acquired = (semaphore.acquire(timeout=max(0.0, remaining))
-                    if remaining is not None else semaphore.acquire())
+        acquired = lane_slots.acquire(semaphore, kind, remaining)
         if not acquired:
             return finish(budget_result())
         done = threading.Event()

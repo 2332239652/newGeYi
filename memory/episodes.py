@@ -13,6 +13,7 @@ import time
 
 from ..storage.database import is_private_session_key
 from . import private_progress
+from .episode_match import _anchors, _related, _replacement
 from .episode_recall import _EVIDENCE, render_episodes
 from .episode_recall import _RESIDENT_MARK as _RESIDENT_MARK
 
@@ -45,34 +46,11 @@ _PLAN = re.compile(r'待会|等会|等下|一会儿|下次|改天|打算|准备|
 _PLAN_STORY = re.compile(r'待会|等会|等下|一会儿|下次|改天|打算|准备|要不|不如|想要|吗[？?\s]*$|[？?]')
 # 自动过期的约定提议在 result 里带这个前缀（列表里据此单独归类）
 EXPIRED_RESULT_PREFIX = '自动过期'
-_GENERIC = re.compile(r'明天|后天|昨天|今天|两人|双方|我们|你们|一起|约好|约定|答应|承诺|保证|确认|确实|记得|已经|完成|结果|收到|成功|取消|撤回|上次|后来|这次|本人|对方|歌伊|用户|可以|帮你|陪你|给你|我会|好了')
-
-
-_LIGHT_CHARS = set('去来做到在是有没不都很太也又就才还再把被让给向往从跟和与或对说讲问想觉得要能会好吧呢吗嘛呀啊哦嗯啦哈着过')
-
-
-def _clean_text(text):
-    clean = _GENERIC.sub('', str(text)).lower()
-    return re.sub(r'[的了我你他她和与再吧呀啊会要把将就都也很在是说过着]', '', clean)
-
-
-def _anchors(text):
-    clean = _clean_text(text)
-    parts = re.findall(r'[\u4e00-\u9fff]+|[a-z0-9_]{3,}', clean)
-    return {p[i:i+2] for p in parts if re.search(r'[\u4e00-\u9fff]', p) for i in range(len(p)-1)} | {
-        p for p in parts if not re.search(r'[\u4e00-\u9fff]', p)}
-
-
-def _content_chars(text):
-    return {ch for ch in re.findall(r'[\u4e00-\u9fff]', _clean_text(text)) if ch not in _LIGHT_CHARS}
-
-
-def _related(text, target):
-    keys = _anchors(target)
-    if bool(keys) and len(keys & _anchors(text)) >= max(1, (len(keys) + 2) // 3):
-        return True
-    target_chars = _content_chars(target)
-    return bool(target_chars) and bool(target_chars & _content_chars(text))
+def _specific_confirmation(evidence, snap, body, result, pattern):
+    # 同一条主动确认必须同时支持对象与结果。单个共字不构成履约凭据。
+    return any(_anchors(body) & _anchors(e['quote'])
+               and _supports([e], snap, body, pattern) and _supports([e], snap, result, pattern)
+               for e in evidence)
 
 
 def _relevant_sentences(text, scope_quote=''):
@@ -274,7 +252,14 @@ class EpisodeMemory:
             owners.add((str(uid), row['metadata']['space_id']))
         events, commitments = {}, {}
         for uid, space in sorted(owners):
-            known = self.list_for_user(session_key, uid, space, limit=20)
+            query = ' '.join(r['content'] for r in records.values() if r['role'] == 'user'
+                             and str(r['sender_id']) == uid and r['metadata']['space_id'] == space)
+            known = self.list_for_user(session_key, uid, space, limit=100 if query else 20)
+            keys = _anchors(query)
+            for field in known:
+                known[field].sort(key=lambda r: len(keys & _anchors(r.get('content') or r.get('summary'))),
+                                  reverse=True)
+                known[field] = known[field][:20]
             events.update({r['id']: r for r in known['events'] if not r.get('superseded_by')})
             commitments.update({r['id']: r for r in known['commitments']})
         return {'session_key': session_key, 'forget_epoch': self.store.forget_epoch(),
@@ -509,7 +494,7 @@ class EpisodeMemory:
                         # ordinary外部结果永远依据用户明确确认；剧情才接受对应角色的实际动作。
                         confirming = user if space == 'chat' else actor + user
                         pattern = _DONE if space == 'chat' else re.compile(_DONE.pattern + '|' + _ENACT.pattern)
-                        if not _supports(confirming, snap, body, pattern) or not _supports(confirming, snap, result, pattern):
+                        if not _specific_confirmation(confirming, snap, body, result, pattern):
                             raise ValueError('episode fulfillment requires related actual result evidence')
                     if state == 'cancelled' and not _supports(user, snap, body, _CANCEL):
                         raise ValueError('episode cancellation requires related explicit user cancellation')
@@ -526,7 +511,7 @@ class EpisodeMemory:
                         raise ValueError('episode superseding must be new commitment')
                     if 'supersedes_id' in item:
                         prior = snap['commitments'][item['supersedes_id']]
-                        if prior['status'] not in ('open', 'proposed') or not user:
+                        if prior['status'] not in ('open', 'proposed') or not _replacement(prior, user):
                             raise ValueError('episode superseding requires active prior and user evidence')
                 # 空间+所有来源ID+操作类型/目标确定幂等键；冲突正文报错。
                 op = [session_key, space, uid, kind, item.get('id', 0),
@@ -835,7 +820,7 @@ class EpisodeMemory:
                     max_commitments=2, resident_chars=None):
         if not self.config.get('memory_episodes_enabled', True):
             return ''
-        known = self.list_for_user(session_key, user_id, space_id, limit=60)
+        known = self.list_for_user(session_key, user_id, space_id, limit=100)
         # 自动过期的提议从来没成立过，不该再被歌伊在聊天里提起（人工取消的仍保留，让她知道"取消过"）
         known['commitments'] = [
             r for r in known['commitments']
