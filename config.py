@@ -30,7 +30,7 @@ DATA_DIR_NAME = 'newGeYi'
 # 2026-10-30：上一轮发了 v2.6.0 但只改了 app.json，这里还留在 2.5.0，
 # 于是日志/「歌伊状态」全都是 v2.5.0，和 GitHub 上的 tag 对不上。
 # 现在启动时会主动比对两个版本号，不一致就打 warning（见 version_mismatch）。
-PLUGIN_VERSION = '2.28.3'
+PLUGIN_VERSION = '2.28.4'
 
 # 主动搭话的“无事可说不回复”标记（模型只需输出这一行即表示忽略）
 SKIP_ACTIVE = '【歌伊忽略】'
@@ -495,6 +495,8 @@ DEFAULT_CONFIG = {
     # 全局附加请求头，会并进每个渠道（个别中转站要求自定义 header 时用）
     'extra_headers': {},
     'reaction_observe_enabled': True, 'reaction_active_enabled': True, 'reaction_with_reply_enabled': True,
+    # 跨插件出站感知会把骰娘等其他插件的群消息写入歌伊上下文；修改后重载插件。
+    'cross_plugin_observer_enabled': False,
     'image_enabled': True,
     'image_max_per_turn': 5,           # 每次最多附几张
     # 单张上限 4 MB。**超过会先降采样**（Pillow 压到 1568px 的 JPEG），压不下来才丢弃；

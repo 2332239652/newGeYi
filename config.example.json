@@ -83,6 +83,7 @@
   "sponsor_tier2_ids": [],
   "sponsor_expiry": {},
   "reply_audit_enabled": true,
+  "cross_plugin_observer_enabled": false,
   "meta_leak_guard_enabled": true,
   "panel_local_enabled": true,
   "max_retries": 1,

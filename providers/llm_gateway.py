@@ -1400,7 +1400,7 @@ class LLMGateway:
         self._probe_stop.set()
         thread = self._probe_thread
         if thread is not None and thread.is_alive():
-            thread.join(timeout=2)
+            thread.join(timeout=0.05)
 
     def _probe_loop(self) -> None:
         interval = max(30, int(self._failover_cfg.get('probe_interval_seconds', 900) or 900))

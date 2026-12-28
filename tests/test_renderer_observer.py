@@ -155,6 +155,7 @@ def sessions():
 class ObserverIdentityTest(unittest.TestCase):
     def test_multi_bot_platform_sdk_host_matrix(self):
         runtime = FakeRuntime()
+        runtime.config = {'cross_plugin_observer_enabled': True}
         observer = CrossPluginObserver(runtime)
         for session in sessions():
             observer.on_other_plugin_sent(session, '相同系统输出', bot_id='90001')
@@ -191,6 +192,7 @@ class ObserverIdentityTest(unittest.TestCase):
 
     def test_both_wrappers_dedup_group_and_skip_private_dice_reply(self):
         runtime = FakeRuntime()
+        runtime.config = {'cross_plugin_observer_enabled': True}
         original_calls = []
         dice = SimpleNamespace(crossHook=SimpleNamespace(dictHookFunc={
             'msgHook': lambda *args, **kw: original_calls.append(args) or 'dice-ok'}))

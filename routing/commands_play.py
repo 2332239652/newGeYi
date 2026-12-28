@@ -16,7 +16,6 @@ from ..config import get_resource_path
 from ..memory.spaces import snapshot_space
 from ..presentation import marbles, sketch
 from ..presentation.cards import Card, Entry, Section
-from ..presentation.renderer import escape_message_text
 from .command_registry import NOT_HANDLED, reply_body
 
 logger = logging.getLogger('newGeYi.play')
@@ -77,7 +76,7 @@ def _question(game):
 
 def _result(game, winner=''):
     answer = game.names[0]
-    intro = f'{escape_message_text(winner)} 最先猜中！' if winner else '揭晓啦！'
+    intro = f'{winner} 最先猜中！' if winner else '揭晓啦！'
     return Card('猜画揭晓', text=f'{intro}是「{answer}」。发「再来一题」继续。',
                 picture=partial(sketch.solution, game.pictures, answer, winner))
 
@@ -226,7 +225,7 @@ class PlayCommands:
         if not choices:
             return '给我 2 到 5 个不同的选项，每项最多 8 个字。比如「帮我选 火锅 烤肉 寿司」。'
         winner, route = marbles.race(len(choices))
-        text = '我选「' + escape_message_text(choices[winner]) + '」！'
+        text = '我选「' + choices[winner] + '」！'
         if not route:
             return text
         return Card('弹珠帮我选', text=text, picture=partial(marbles.movie, choices, winner, route))

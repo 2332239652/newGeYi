@@ -340,7 +340,8 @@ class LocalPanelServer:
                            self.port, exc)
             return ''
         self._http = httpd
-        self._thread = threading.Thread(target=httpd.serve_forever, name='geyi-panel', daemon=True)
+        self._thread = threading.Thread(target=lambda: httpd.serve_forever(poll_interval=0.05),
+                                        name='geyi-panel', daemon=True)
         self._thread.start()
         self._url = 'http://%s:%d/p/%s/' % (HOST, httpd.server_address[1], self.token)
         logger.info('本地面板已启动：%s （只监听 127.0.0.1；QQ 里发「面板地址」可再取一次）', self._url)

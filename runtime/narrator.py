@@ -25,7 +25,7 @@ from ..memory import story_ledger as ledger_mod
 from ..memory import story_progress, story_quota, story_segments
 from ..memory.curator import extract_json
 from ..models import ModelRequest
-from ..presentation.renderer import audit_reply, escape_message_text
+from ..presentation.renderer import audit_reply, outbound_actions, safe_outbound_text
 from ..relationship.stages import MAX_STAGE, STAGE_NAMES, STAGES, audit_overstep
 
 logger = logging.getLogger('newGeYi.narrator')
@@ -279,7 +279,7 @@ class NarratorService:
 
     def _say(self, msg, text: str) -> bool:
         try:
-            result = self.r.reply(msg, text)
+            result = self.r.reply(msg, outbound_actions(safe_outbound_text(text)))
         except Exception:  # noqa: BLE001 - 发送失败按未送达处理
             logger.exception('旁白发送异常')
             return False
@@ -352,7 +352,7 @@ class NarratorService:
             if mode == 'redo' and ledger_mod.retract_last(final) is None:
                 self._say(msg, '旁白状态刚刚变了，重来取消，请再发一次。')
                 return False
-            if not self._say(msg, '【旁白】' + escape_message_text(result['narration'])):
+            if not self._say(msg, '【旁白】' + result['narration']):
                 self._say(msg, '这条旁白被平台拒收了，这次不计次数，剧情也没有推进。请稍后再发一次。')
                 return False
             if lease is not None:
@@ -390,7 +390,7 @@ class NarratorService:
         if removed is None:
             return self._say(msg, '没有可以撤回的旁白。')
         preview = ' '.join(str(removed.get('text') or '').split())[:24]
-        self._say(msg, f'↩️ 已撤回上一段旁白（「{escape_message_text(preview)}…」），故事摘要和旁白的计划也回到了它之前。\n'
+        self._say(msg, f'↩️ 已撤回上一段旁白（「{preview}…」），故事摘要和旁白的计划也回到了它之前。\n'
                        '提示：已经发出的那条消息 QQ 里还在，撤回的是旁白的记录；歌伊这期间说过的话不会被改写。')
 
     # ---------- 生成 ----------

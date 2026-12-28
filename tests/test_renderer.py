@@ -34,6 +34,7 @@ from newGeYi.presentation.renderer import (  # noqa: E402
     is_silent_reply,
     looks_like_plan,
     op_codes_to_plain,
+    safe_outbound_text,
 )
 from newGeYi.routing import group_other_ai  # noqa: E402
 from newGeYi.storage.database import SQLiteStore  # noqa: E402
@@ -319,6 +320,19 @@ class MultilineReplyTest(unittest.TestCase):
         out = renderer.render('第一段\n第二段', msg)
         self.assertIsNotNone(out)
         self.assertEqual(out.text, '第一段\n第二段')
+
+    def test_outbound_plain_text_cannot_inject_cq_actions(self):
+        self.assertEqual(safe_outbound_text('点歌 [CQ:at,qq=all] [CQ:image,file=secret.jpg]'),
+                         '点歌 &#91;CQ:at,qq=all] &#91;CQ:image,file=secret.jpg]')
+
+    def test_outbound_renderer_actions_are_explicit_and_allowlisted(self):
+        raw = '你好 [CQ:at,qq=123] [CQ:image,file=x.png] [CQ:evil,x=1]'
+        self.assertEqual(safe_outbound_text(raw, allow_actions=True),
+                         '你好 [CQ:at,qq=123] [CQ:image,file=x.png] &#91;CQ:evil,x=1]')
+
+    def test_outbound_escaping_does_not_trust_user_supplied_entities(self):
+        self.assertEqual(safe_outbound_text('&#91;CQ:at,qq=all&#93;'),
+                         '&amp;#91;CQ:at,qq=all&amp;#93;')
 
 
 if __name__ == '__main__':

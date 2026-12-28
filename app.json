@@ -3,20 +3,15 @@
     "author": "newGeYi",
     "namespace": "newGeYi",
     "info": "通用 AI 对话框架，支持 QQ机器人与骰娘联动、多人群聊、长期记忆、私聊 GAL 剧情存档、世界书、自拍、语音、多模型路由和可视化管理。",
-    "version": "2.28.3",
-    "svn": 22803,
+    "version": "2.28.4",
+    "svn": 22804,
     "compatible_svn": 190,
     "priority": 10000,
-    "message_mode": "olivos_string",
+    "message_mode": "old_string",
     "support": [
         {
             "sdk": "onebot",
             "platform": "qq",
-            "model": "all"
-        },
-        {
-            "sdk": "all",
-            "platform": "all",
             "model": "all"
         }
     ],

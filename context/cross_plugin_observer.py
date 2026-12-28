@@ -230,6 +230,9 @@ def install_cross_plugin_observer(runtime: Any) -> CrossPluginObserver:
     幂等：已经挂过的钩子带 `_geyi_hooked` 标记，重载时跳过（不套娃）；
     可撤销：每个替换都登记了还原回调，`Runtime.save()` 会调 `observer.detach()`。
     """
+    if not getattr(runtime, 'config', {}).get('cross_plugin_observer_enabled', False):
+        logger.info('跨插件消息感知默认关闭（cross_plugin_observer_enabled=false）')
+        return CrossPluginObserver(runtime)
     observer = CrossPluginObserver(runtime)
 
     # 1. 钩入 OlivaDiceCore.crossHook (捕获骰娘专属检定/理智/掷骰等输出)

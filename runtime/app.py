@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from dataclasses import dataclass, replace
 import copy
+from html import unescape
 import logging
 import os
 import random
@@ -39,7 +40,8 @@ from ..memory.repository import MemoryRepository
 from ..memory.spaces import current_space, snapshot_space
 from ..memory.worldbook import WorldbookService
 from ..models import IncomingMessage, SessionKey
-from ..presentation.renderer import Renderer, detect_meta_leak, is_silent_reply, op_codes_to_plain
+from ..presentation.renderer import (Renderer, detect_meta_leak, is_silent_reply,
+                                     op_codes_to_plain, outbound_actions, safe_outbound_text)
 from ..providers.llm_gateway import RoutingLLMGateway
 from ..relationship.service import RelationshipService
 from ..relationship.stages import DAILY_TOPIC_HEADING
@@ -1166,7 +1168,7 @@ class Runtime:
         if not self._message_space_current(msg):
             return
         assistant_metadata = self._assistant_memory_metadata(msg)
-        delivery = self.reply(msg, rendered.text)
+        delivery = self.reply(msg, outbound_actions(rendered.text))
         if not delivery.accepted:
             return
         delivered_at = time.time()
@@ -1279,7 +1281,8 @@ class Runtime:
     def reply(self, msg: IncomingMessage, text: str) -> DeliveryResult:
         if not self._send_allowed(msg.session.session_type, msg.session.target_id):
             return DeliveryResult(False, error='safety_limit')
-        plain = op_codes_to_plain(text).strip()
+        text = safe_outbound_text(text)
+        plain = unescape(op_codes_to_plain(text)).strip()
         cache_key = (msg.session.as_text(), plain)
         # 同步出站观察钩子可在 send 返回前触发；临时抑制不代表已发事实。
         with self._self_sent_lock:

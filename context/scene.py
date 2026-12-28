@@ -287,7 +287,7 @@ class SceneKeeper:
         self._stop.set()
         thread, self._thread = self._thread, None
         if thread is not None:
-            thread.join(timeout=2.0)
+            thread.join(timeout=0.05)
 
     def _loop(self) -> None:
         while not self._stop.is_set():

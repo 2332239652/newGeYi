@@ -225,9 +225,9 @@ class CommandsTest(unittest.TestCase):
         self.assertIn('小星（123456789）', self.last())
         nickname = '[CQ:at,qq=all]'
         self.assertTrue(self.run_text(f'本群其他AI 添加 123456789 {nickname}'))
-        self.assertIn('已更新其他AI昵称：&#91;CQ:at,qq=all&#93;（123456789）', self.last())
+        self.assertIn('已更新其他AI昵称：&#91;CQ:at,qq=all]（123456789）', self.last())
         self.assertTrue(self.run_text('本群其他AI 列表'))
-        self.assertIn('&#91;CQ:at,qq=all&#93;（123456789）', self.last())
+        self.assertIn('&#91;CQ:at,qq=all]（123456789）', self.last())
         self.assertNotIn(nickname, self.last())
 
     def test_group_admin_delete_and_clear(self):

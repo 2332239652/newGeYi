@@ -46,6 +46,48 @@ def escape_message_text(text: str, *, parameter: bool = False) -> str:
     text = str(text).replace('&', '&amp;').replace('[', '&#91;').replace(']', '&#93;')
     return text.replace(',', '&#44;') if parameter else text
 
+
+class OutboundActions(str):
+    """Explicitly tagged text created by trusted renderers, never by users or models."""
+
+
+def outbound_actions(text: str) -> OutboundActions:
+    return OutboundActions(str(text or ''))
+
+
+_OUTBOUND_ACTION_RE = re.compile(r'\[(CQ):([a-z_]+)(?:,([^\]]*))?\]')
+_OUTBOUND_ACTIONS = {'at', 'image', 'face', 'record', 'video', 'reply'}
+
+
+def safe_outbound_text(text: str, *, allow_actions: bool | None = None) -> str:
+    """Encode all ordinary text, optionally retaining renderer-generated CQ actions."""
+    if allow_actions is None:
+        allow_actions = isinstance(text, OutboundActions)
+    if isinstance(text, OutboundActions):
+        # Renderer output already encodes every user/model text segment and only
+        # inserts CQ actions from its structured, allowlisted action builder.
+        return str(text)
+    text = str(text or '')
+    if not allow_actions:
+        return _escape_outbound_plain(text)
+    result = []
+    cursor = 0
+    for match in _OUTBOUND_ACTION_RE.finditer(text):
+        result.append(_escape_outbound_plain(text[cursor:match.start()]))
+        if match.group(2) in _OUTBOUND_ACTIONS:
+            result.append(match.group(0))
+        else:
+            result.append(_escape_outbound_plain(match.group(0)))
+        cursor = match.end()
+    result.append(_escape_outbound_plain(text[cursor:]))
+    return ''.join(result)
+
+
+def _escape_outbound_plain(text: str) -> str:
+    """Escape CQ/OP control openers while preserving ordinary square brackets."""
+    text = str(text).replace('&', '&amp;')
+    return re.sub(r'\[(?=(?:CQ|OP):)', '&#91;', text, flags=re.I)
+
 # 立绘表：名称 -> {'file': 文件名, 'desc': 什么时候用}
 #
 # 为什么放在数据文件里而不是写死在代码里（2026-09 改）：

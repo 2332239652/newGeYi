@@ -6,6 +6,7 @@
 """
 
 import logging
+import re
 
 from . import config, opk_resources
 from .panel_server import LocalPanelServer
@@ -61,6 +62,13 @@ def _start_panel_server():
     global _panel_server
     if _panel_server is not None or _load_error:
         return
+    if _has_native_webui():
+        try:
+            _runtime.native_webui = True
+        except Exception:
+            pass
+        _logger.info('检测到 OlivOS 原生 WebUI，不启动本地调试端口')
+        return
     try:
         _panel_server = LocalPanelServer(_get_panel())
         _panel_server.start()
@@ -72,6 +80,18 @@ def _start_panel_server():
     except Exception:  # noqa: BLE001 - 面板起不来绝不能影响机器人
         _logger.exception('本地面板启动失败，机器人继续运行')
         _panel_server = None
+
+
+def _has_native_webui():
+    """OlivOS 1.0+ provides the authenticated plugin page and message bridge."""
+    try:
+        import OlivOS
+        info = getattr(OlivOS, 'infoAPI', None)
+        version = str(getattr(info, 'OlivOS_Version', '') or '')
+        match = re.match(r'^(\d+)\.(\d+)(?:\.(\d+))?', version)
+        return bool(match and tuple(int(x or 0) for x in match.groups()) >= (1, 0, 0))
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return False
 
 
 class Event(object):
@@ -90,6 +110,10 @@ class Event(object):
         global _afdian
         opk_resources.restore(config.get_data_dir())
         _runtime.init_after(Proc)
+        try:
+            _runtime.native_webui = _has_native_webui()
+        except Exception:
+            pass
         if not _load_error and _afdian is None:
             _afdian = afdian.start(_runtime._notify_owner)
         _start_panel_server()

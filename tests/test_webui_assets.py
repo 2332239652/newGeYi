@@ -39,6 +39,8 @@ class WebUIAssetsTest(unittest.TestCase):
         self.assertEqual(manifest['name'], '歌伊')
         self.assertEqual(manifest['namespace'], 'newGeYi')
         self.assertEqual(manifest['webui_config'][0]['path'], 'webui/index.html')
+        self.assertEqual(manifest['message_mode'], 'old_string')
+        self.assertEqual(manifest['support'], [{'sdk': 'onebot', 'platform': 'qq', 'model': 'all'}])
 
     def test_page_and_public_docs_drop_old_brand(self):
         # 不碰回滚目录；仅检查当前交付文字。

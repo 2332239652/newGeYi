@@ -18,7 +18,6 @@ import time
 from contextlib import nullcontext
 
 from ..models import IncomingMessage, SessionKey
-from ..presentation.renderer import escape_message_text
 from ..relationship.stages import EVENT_OPENERS
 from ..runtime.private_gate import PrivateGate
 from .private_active_compose import ProactiveComposer
@@ -899,7 +898,7 @@ class PrivateActiveService:
                     return False
                 msg = dataclasses.replace(msg, event=event)
         try:
-            result = reply(msg, escape_message_text(text))
+            result = reply(msg, text)
         except Exception:  # noqa: BLE001
             logger.exception('私聊主动：发送失败')
             return False

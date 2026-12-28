@@ -29,7 +29,6 @@ from ..memory.spaces import (
 from ..memory.worldbook import list_story_mode_users, set_story_mode
 from ..models import IncomingMessage
 from ..presentation.renderer import (
-    escape_message_text,
     load_emote_table,  # noqa: F401  （保留导出）
 )
 from ..runtime import sponsors
@@ -270,6 +269,8 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands,
         """骰主自查：本地面板地址（核心没有 OlivOS WebUI 时唯一的入口）。"""
         server = getattr(self.r, 'panel_server', None)
         if server is None:
+            if getattr(self.r, 'native_webui', False):
+                return '当前 OlivOS 已提供原生插件页面：进入「插件页面 → 歌伊调试台」即可使用。'
             return ('本地面板没有在跑：要么 `panel_local_enabled` 被关掉了，'
                     '要么端口被占用（看日志「本地面板启动失败」）。')
         url = getattr(server, 'url', '')
@@ -571,8 +572,8 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands,
 
     @staticmethod
     def _plain_command_text(value) -> str:
-        """命令回执直接走 Runtime.reply：先打断 CQ/OP 码和实体编码。"""
-        return str(value or '').replace('&', '&amp;').replace('[', '&#91;').replace(']', '&#93;')
+        """命令回执交给 Runtime.reply 统一编码，避免各命令使用不同规则。"""
+        return str(value or '')
 
     def _episode_memory(self):
         # 延迟导入，模块关闭时不影响既有命令加载。
@@ -1291,7 +1292,7 @@ class CommandRouter(ExtraCommands, MemoryCommands, CardCommands, StatusCommands,
     def _other_ai_receipt(self, session_key: str, text: str) -> str:
         masked = group_other_ai.mask_other_ai_names(
             text, self.r.store, session_key, protected_re=None)
-        return escape_message_text(masked)
+        return masked
 
     def _cmd_private_active_consent(self, msg: IncomingMessage, command: str) -> None:
         session_key = msg.session.as_text()

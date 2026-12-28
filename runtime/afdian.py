@@ -110,7 +110,7 @@ class Afdian:
 
     def stop(self):
         self.stopped.set()
-        self.thread.join(timeout=3)
+        self.thread.join(timeout=0.05)
 
 
 def start(notify):

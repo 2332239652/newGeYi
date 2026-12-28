@@ -18,7 +18,6 @@ from ..memory import immersion as immersion_mod
 from ..memory.spaces import current_space, exploration_enabled, list_stories
 from ..models import IncomingMessage
 from ..presentation import card_sender
-from ..presentation.renderer import escape_message_text
 from ..runtime import sponsor_models
 from .command_registry import NOT_HANDLED
 from .command_table import COMPANION_INTRO, COMPANION_LABEL, COMPANION_MODES, IMMERSION_GROUP_DENY
@@ -358,20 +357,20 @@ class ExtraCommands:
         if service is None:
             return NOT_HANDLED
         reply = service.quota_text(msg)
-        return escape_message_text(reply) if reply else ''
+        return reply or ''
 
     def _cmd_image_style(self, msg: IncomingMessage, mode: str, arg: str = ''):
         service = self._image_service(msg)
         if service is None:
             return NOT_HANDLED
-        return escape_message_text(service.style_text(msg, mode, arg))
+        return service.style_text(msg, mode, arg)
 
     def _cmd_image_outfit(self, msg: IncomingMessage, arg: str):
         service = self._image_service(msg)
         if service is None:
             return NOT_HANDLED
         reply = service.request(msg, arg.replace('【图片】', ' ').strip(), change_outfit=True)
-        return escape_message_text(reply) if reply else ''
+        return reply or ''
 
     def _cmd_image_draw(self, msg: IncomingMessage, selfie: bool, arg: str):
         if selfie and arg and not arg.isdecimal():
@@ -380,7 +379,7 @@ class ExtraCommands:
         if service is None:
             return NOT_HANDLED
         reply = service.request(msg, arg)
-        return escape_message_text(reply) if reply else ''
+        return reply or ''
 
     # ------------- 卡片（图片回复） -------------
     def send_card(self, msg: IncomingMessage, card, *, plain: bool = False, name: str = '') -> bool:

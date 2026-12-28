@@ -25,6 +25,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
+from ..presentation.renderer import outbound_actions, safe_outbound_text
 
 # ---- 谁能用 ----
 EVERYONE = 'everyone'
@@ -261,7 +262,9 @@ class Registry:
             router.send_card(msg, result, plain=hit.plain, name=cmd.names[0])
             return True
         if result:
-            router.r.reply(msg, result)
+            # Command output is ordinary text. Encode it before it reaches any
+            # adapter, while preserving the two-argument Runtime.reply contract.
+            router.r.reply(msg, outbound_actions(safe_outbound_text(result)))
         return True
 
 

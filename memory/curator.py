@@ -915,7 +915,7 @@ class MemoryCurator:
         self._stop.set()
         thread = self._thread
         if thread is not None and thread.is_alive():
-            thread.join(timeout=2)
+            thread.join(timeout=0.05)
 
     PROPOSAL_SWEEP_SECONDS = 3600
     _last_expire = 0.0

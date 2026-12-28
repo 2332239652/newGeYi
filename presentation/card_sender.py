@@ -18,7 +18,7 @@ from pathlib import Path
 from ..config import get_state_dir
 from . import card_renderer
 from .cards import Card
-from .renderer import SEND_IMAGE, escape_message_text
+from .renderer import SEND_IMAGE, escape_message_text, outbound_actions, safe_outbound_text
 
 logger = logging.getLogger('newGeYi.card')
 
@@ -72,7 +72,7 @@ def send_card(runtime, msg, card: Card, *, plain: bool = False, name: str = '') 
     global _warned_unavailable
 
     def fallback():
-        result = runtime.reply(msg, card.to_text())
+        result = runtime.reply(msg, outbound_actions(safe_outbound_text(card.to_text())))
         if card.on_delivery:
             card.on_delivery(getattr(result, 'accepted', result is not False))
         return False
@@ -91,7 +91,8 @@ def send_card(runtime, msg, card: Card, *, plain: bool = False, name: str = '') 
         logger.exception('卡片渲染失败，退回文字：%s', card.title)
         return fallback()
     for index, path in enumerate(paths):
-        outcome = runtime.reply(msg, SEND_IMAGE % escape_message_text(f'file:///{path.resolve()}', parameter=True))
+        outcome = runtime.reply(msg, outbound_actions(
+            SEND_IMAGE % escape_message_text(f'file:///{path.resolve()}', parameter=True)))
         if not getattr(outcome, 'accepted', outcome is not False):
             logger.warning('卡片图片被适配器拒绝，退回文字：%s | %s', card.title, getattr(outcome, 'error', ''))
             if index == 0:                                  # 第一张就没发出去：整张改发文字；已发出去的页不重复

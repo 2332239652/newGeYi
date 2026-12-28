@@ -30,7 +30,8 @@ from ..imagegen import outfit as outfit_mode
 from ..imagegen import portraits, prompt_writer, quota, style_selection
 from ..imagegen.situation import Situation
 from ..imagegen.styles import STYLE_PRESETS
-from ..presentation.renderer import SEND_AT, SEND_IMAGE, escape_message_text
+from ..presentation.renderer import (SEND_AT, SEND_IMAGE, escape_message_text,
+                                     outbound_actions, safe_outbound_text)
 from ..storage.safety import attributed
 from . import image_scope, sponsors
 
@@ -383,7 +384,7 @@ class ImageService:
             return False
         reply = self.request(msg, scene, change_outfit=True)
         if reply:
-            self.r.reply(msg, escape_message_text(reply))
+            self.r.reply(msg, reply)
         return True
 
     def _outfit_reference(self, msg):
@@ -497,7 +498,8 @@ class ImageService:
         msg = job['msg']
         try:
             prefix = (SEND_AT % job['uid'] + ' ') if msg.is_group else ''     # 群里图是稍后才到的，@ 一下请求者
-            self.r.reply(self._with_event(msg), prefix + escape_message_text(text))
+            out = prefix + safe_outbound_text(text)
+            self.r.reply(self._with_event(msg), outbound_actions(out) if prefix else out)
         except Exception:  # noqa: BLE001
             logger.exception('生图提示发送失败')
 
@@ -649,7 +651,7 @@ class ImageService:
             f'file:///{path.resolve()}', parameter=True)
         if not self._begin_delivery(job):
             return False
-        out = self.r.reply(self._with_event(msg), text)
+        out = self.r.reply(self._with_event(msg), outbound_actions(text))
         if not getattr(out, 'accepted', False):
             logger.warning('生图：图片发送被拒 | …%s | %s', job['uid'][-4:], getattr(out, 'error', ''))
             self._say(job, '这张图没发出去，次数没扣，稍后再试吧～')
