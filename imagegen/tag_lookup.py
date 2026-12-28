@@ -16,6 +16,11 @@ from pathlib import Path
 
 EXPECTED_ROWS = 5481
 _DATA = Path(__file__).with_name('tag_dictionary.json')
+# OPK 启动后临时目录会消失。只预读词典，索引仍在首次需要时建立。
+try:
+    _BUNDLED = _DATA.read_bytes()
+except OSError:
+    _BUNDLED = None
 _MAX_TERM_LENGTH = 80
 
 # Curated art-language crosswalk. Target tags are always resolved against the
@@ -159,7 +164,7 @@ def _dedupe(values):
 @lru_cache(maxsize=1)
 def _load():
     """Validate all rows once and build exact indexed lookups."""
-    payload = json.loads(_DATA.read_text(encoding='utf-8'))
+    payload = json.loads(_BUNDLED if _BUNDLED is not None else _DATA.read_bytes())
     if not isinstance(payload, list) or len(payload) != EXPECTED_ROWS:
         raise ValueError('incomplete local tag dictionary')
     bytag, english, chinese = {}, defaultdict(list), defaultdict(list)

@@ -28,6 +28,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
+_WEB_ROOT = (Path(__file__).resolve().parent / 'webui').resolve()
+
+
+def _cache_web():
+    cache = {}
+    for name in ('index.html', 'assets/geyi-avatar.webp', 'assets/geyi-portrait.webp'):
+        path = (_WEB_ROOT / name).resolve()
+        if _WEB_ROOT in path.parents and path.is_file():
+            cache[name] = path.read_bytes()
+    return cache
+
+
+_WEB_CACHE = _cache_web()
 logger = logging.getLogger('newGeYi.panel_server')
 
 HOST = '127.0.0.1'                  # 只监听回环，别改
@@ -132,6 +145,18 @@ def _json_bytes(value) -> bytes:
     return json.dumps(value, ensure_ascii=False).encode('utf-8')
 
 
+def _web_bytes(root, relative):
+    if root == _WEB_ROOT and not root.exists():
+        return _WEB_CACHE.get(relative)
+    try:
+        target = (root / relative).resolve(strict=True)
+        if root in target.parents and target.is_file():
+            return target.read_bytes()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
 def _make_handler(server: 'LocalPanelServer'):
     root = server.web_root
     token_path = '/p/%s/' % server.token
@@ -181,15 +206,6 @@ def _make_handler(server: 'LocalPanelServer'):
                 return None
             return path[len(token_path):]
 
-        def _file(self, relative: str):
-            try:
-                candidate = (root / relative).resolve(strict=True)
-            except (OSError, RuntimeError):
-                return None
-            if candidate != root and root not in candidate.parents:
-                return None                     # 越界（.. 或符号链接）
-            return candidate if candidate.is_file() else None
-
         # ---------- 路由 ----------
         def do_GET(self):  # noqa: N802 - 标准库要求这个名字
             if not self._host_ok():
@@ -203,22 +219,22 @@ def _make_handler(server: 'LocalPanelServer'):
                 self._send(200, _HOST_HTML.encode('utf-8'), 'text/html; charset=utf-8')
                 return
             if route in ('page', 'page/'):
-                target = self._file('index.html')
+                target = _web_bytes(root, 'index.html')
                 if target is None:
                     self._json(404, {'error': 'webui/index.html 缺失'})
                     return
-                self._send(200, target.read_bytes(), 'text/html; charset=utf-8')
+                self._send(200, target, 'text/html; charset=utf-8')
                 return
             if route.startswith('assets/'):
-                target = self._file(route)
+                target = _web_bytes(root, route)
                 if target is None:
                     self._json(404, {'error': '资源不存在'})
                     return
-                suffix = target.suffix.lower()
+                suffix = Path(route).suffix.lower()
                 kind = {'.webp': 'image/webp', '.png': 'image/png', '.jpg': 'image/jpeg',
                         '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.css': 'text/css; charset=utf-8',
                         '.js': 'application/javascript; charset=utf-8'}.get(suffix, 'application/octet-stream')
-                self._send(200, target.read_bytes(), kind)
+                self._send(200, target, kind)
                 return
             self._json(404, {'error': '未知路径'})
 
@@ -284,7 +300,7 @@ class LocalPanelServer:
         self.panel = panel
         self.config = panel.runtime.config if config is None else config
         self.token = secrets.token_urlsafe(24)
-        self.web_root = (Path(__file__).resolve().parent / 'webui').resolve()
+        self.web_root = _WEB_ROOT
         self._http = None
         self._thread = None
         self._url = ''

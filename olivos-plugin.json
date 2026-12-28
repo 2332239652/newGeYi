@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "namespace": "newGeYi",
+  "summary": "支持群聊与私聊的角色聊天助手，提供长期记忆、剧情存档、图片卡片和可视化管理。",
+  "description": "歌伊可以在群里按发言人衔接追问，在私聊中保留日常关系和独立的共演存档。可选功能包括世界书、旁白、猜画、弹珠选择、图片理解、语音与生图。\n\n使用前请配置自己的模型服务和管理员。聊天会保存到本地数据库，相关上下文可能发送到你配置的第三方服务，请告知群成员。插件支持主动消息和后台整理，建议先在测试群检查权限与用量。生图需自行提供立绘和服务凭据，联网问答可选装漫游插件。图片卡片需要中文字体，不可用时回退文字。\n\n安装后发「歌伊菜单」，私聊发「歌伊私聊菜单」。升级前请备份状态目录，目录版与 OPK 不要同时启用。授权条款请阅读仓库 LICENSE。",
+  "category": "entertainment",
+  "tags": [
+    "ai",
+    "群聊",
+    "记忆",
+    "角色扮演",
+    "剧情",
+    "webui"
+  ],
+  "license": "LicenseRef-MITNC-1.0",
+  "repository": "https://github.com/2332239652/newGeYi",
+  "docs": "https://github.com/2332239652/newGeYi/blob/main/README.md",
+  "issues": "https://github.com/2332239652/newGeYi/issues",
+  "icon": "webui/assets/geyi-avatar.webp",
+  "screenshots": [
+    "market/menu.png",
+    "market/story.png",
+    "market/guess.png"
+  ],
+  "compatibility": {
+    "min_olivos_svn": 190,
+    "python": ">=3.11"
+  },
+  "dependencies": {
+    "optional_plugins": [
+      {
+        "namespace": "geyi_bili_wanderer"
+      },
+      {
+        "namespace": "OlivaDiceCore"
+      },
+      {
+        "namespace": "OlivOSOnebotV11"
+      }
+    ],
+    "python": [
+      {
+        "package": "requests",
+        "import_name": "requests"
+      },
+      {
+        "package": "urllib3",
+        "import_name": "urllib3"
+      },
+      {
+        "package": "Pillow",
+        "import_name": "PIL",
+        "optional": false,
+        "reason": "图片卡片与生图参考处理"
+      },
+      {
+        "package": "OlivaDiceCore",
+        "import_name": "OlivaDiceCore",
+        "optional": true,
+        "builtin_expected": false,
+        "reason": "可选宿主插件提供的联动接口，不需要用 pip 安装"
+      },
+      {
+        "package": "OlivOSOnebotV11",
+        "import_name": "OlivOSOnebotV11",
+        "optional": true,
+        "builtin_expected": false,
+        "reason": "可选宿主插件提供的联动接口，不需要用 pip 安装"
+      }
+    ]
+  },
+  "release": {
+    "asset_name": "newGeYi.opk"
+  }
+}

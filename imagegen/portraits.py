@@ -9,7 +9,21 @@ from __future__ import annotations
 
 from pathlib import Path
 
-PORTRAIT_DIR = Path(__file__).resolve().parent.parent / 'data' / 'portraits'
+from ..config import get_data_dir, get_state_dir
+
+_BUNDLED = Path(__file__).resolve().parent.parent / 'data' / 'portraits'
+
+PORTRAIT_DIR = _BUNDLED
+
+
+def _root() -> Path:
+    if PORTRAIT_DIR != _BUNDLED:
+        return PORTRAIT_DIR
+    custom = get_state_dir() / 'portraits'
+    if custom.is_dir():
+        return custom
+    return _BUNDLED if _BUNDLED.is_dir() else get_data_dir() / 'portraits'
+
 
 # key → (文件名, 给提示词模型看的适用场景)
 PORTRAITS = {
@@ -23,7 +37,7 @@ DEFAULT_PORTRAIT = 'standard'
 
 def has_portraits() -> bool:
     """至少要有 `standard` 立绘。开源仓库不附带角色立绘（见 data/portraits/README.md），没放就不开放生图。"""
-    return (PORTRAIT_DIR / PORTRAITS[DEFAULT_PORTRAIT][0]).is_file()
+    return (_root() / PORTRAITS[DEFAULT_PORTRAIT][0]).is_file()
 
 
 def portrait_keys() -> tuple:
@@ -37,9 +51,9 @@ def normalize_key(key) -> str:
 
 def load_portrait(key: str) -> bytes:
     """读立绘字节；文件缺失直接报错（缺了参考图就不该生图，否则歌伊会被画成别人）。"""
-    path = PORTRAIT_DIR / PORTRAITS[normalize_key(key)][0]
+    path = _root() / PORTRAITS[normalize_key(key)][0]
     if not path.is_file() and normalize_key(key) != DEFAULT_PORTRAIT:
-        path = PORTRAIT_DIR / PORTRAITS[DEFAULT_PORTRAIT][0]     # 只放了标准款时，其它款式退回标准款
+        path = _root() / PORTRAITS[DEFAULT_PORTRAIT][0]     # 只放了标准款时，其它款式退回标准款
     return path.read_bytes()
 
 
@@ -48,7 +62,7 @@ def load_optional_reference(filename: str) -> bytes | None:
     name = str(filename or '').strip()
     if not name:
         return None
-    root = PORTRAIT_DIR.resolve()
+    root = _root().resolve()
     path = (root / name).resolve()
     if root not in path.parents or not path.is_file():
         raise FileNotFoundError(f'参考图必须是存在的 data/portraits 子文件：{name}')

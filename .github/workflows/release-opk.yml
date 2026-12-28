@@ -1,0 +1,73 @@
+name: GeYi OPK
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+concurrency:
+  group: geyi-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: newGeYi
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: OlivOS-Team/OlivOSPluginHub
+          ref: 2334c0ad95752c7d0d087f9b3994a176d140c453
+          path: hub
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install requests pillow
+      - name: Public regression tests
+        working-directory: newGeYi
+        run: python tools/run_webui_tests.py
+      - name: Verify version and package
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $env:RELEASE_TAG = $env:GITHUB_REF_NAME
+            if ($env:RELEASE_TAG -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected vX.Y.Z' }
+            git -C newGeYi merge-base --is-ancestor HEAD origin/main
+            if ($LASTEXITCODE) { throw 'Tag must be on main' }
+          }
+          python newGeYi/tools/market/build.py dist
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          python newGeYi/tools/market/smoke.py dist/newGeYi.opk
+      - name: Validate the actual OPK and pinned entry
+        run: |
+          New-Item -Type Directory -Force hub/plugins/newGeYi | Out-Null
+          Copy-Item dist/plugins/newGeYi/entry.json hub/plugins/newGeYi/
+          python hub/scripts/validate_entry.py hub/plugins/newGeYi/entry.json --offline --manifest-dir dist/manifests --asset-fixture-dir dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reviewed-opk
+          path: dist/
+          if-no-files-found: error
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: reviewed-opk
+      - name: Publish verified files to GitHub Releases only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c newGeYi.opk.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file release.md --title "歌伊 $GITHUB_REF_NAME" newGeYi.opk newGeYi.opk.sha256

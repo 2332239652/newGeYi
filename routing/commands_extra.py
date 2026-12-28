@@ -17,6 +17,7 @@ from ..memory import chapter_files, story_ledger
 from ..memory import immersion as immersion_mod
 from ..memory.spaces import current_space, exploration_enabled, list_stories
 from ..models import IncomingMessage
+from ..presentation import card_sender
 from ..presentation.renderer import escape_message_text
 from ..runtime import sponsor_models
 from .command_registry import NOT_HANDLED
@@ -384,7 +385,6 @@ class ExtraCommands:
     # ------------- 卡片（图片回复） -------------
     def send_card(self, msg: IncomingMessage, card, *, plain: bool = False, name: str = '') -> bool:
         """登记表拿到处理函数返回的卡片后调用：能画图就发图，否则发文字（见 presentation/card_sender.py）。"""
-        from ..presentation import card_sender  # noqa: PLC0415 - 懒加载：没装 Pillow 的环境不该影响指令路由
         return card_sender.send_card(self.r, msg, card, plain=plain, name=name)
 
     # ------------- 帮助 -------------

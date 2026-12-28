@@ -7,6 +7,8 @@
 
 import logging
 
+from . import config, opk_resources
+from .panel_server import LocalPanelServer
 from .runtime import afdian
 from .runtime.app import Runtime
 
@@ -60,8 +62,6 @@ def _start_panel_server():
     if _panel_server is not None or _load_error:
         return
     try:
-        from .panel_server import LocalPanelServer
-
         _panel_server = LocalPanelServer(_get_panel())
         _panel_server.start()
         # 命令「面板地址」要能拿到同一个实例
@@ -77,6 +77,7 @@ def _start_panel_server():
 class Event(object):
     @staticmethod
     def init(plugin_event, Proc):
+        opk_resources.capture(config.BASE_DIR)
         _runtime.init(Proc)
         if not _load_error:
             try:
@@ -87,6 +88,7 @@ class Event(object):
     @staticmethod
     def init_after(plugin_event, Proc):
         global _afdian
+        opk_resources.restore(config.get_data_dir())
         _runtime.init_after(Proc)
         if not _load_error and _afdian is None:
             _afdian = afdian.start(_runtime._notify_owner)

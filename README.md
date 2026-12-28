@@ -1,13 +1,15 @@
-# 歌伊 newGeYi v2.28.1
+# 歌伊 newGeYi v2.28.2
+
+**OPK 安装**　下载 Release 的 `newGeYi.opk`，放入 OlivOS 的 `plugin/app/` 后重载。不要与同名目录版同时启用。升级前备份 `plugin/data/newGeYi/`，持久立绘请放在该目录的 `portraits/`，至少提供 `standard.jpg`。包内不含私人立绘、API 凭据和运行数据。请先设置自己的管理员和模型渠道，核实访问权限与用量再开放群聊。使用前告知用户本地记忆及第三方模型处理方式。
 
 面向 [OlivOS](https://github.com/OlivOS-Team/OlivOS) 的角色扮演 AI 聊天插件：多渠道模型路由与故障转移、四层长期记忆、世界书、私聊好感度（galgame 式关系阶段）、
 剧情 / 沉浸模式与旁白、主动私聊、NovelAI 生图、表情包与语音、可视化调试台。
 
-**本次更新**　群聊按发言人衔接追问，私聊可在日常与共演之间切换，旧存档继续沿用。发 `歌伊菜单` 看常用指令，在私聊发 `歌伊私聊菜单` 看存档、旁白与陪聊设置。详见[更新记录](CHANGELOG.md)。
+**记忆与共演**　群聊按发言人衔接追问，私聊可在日常与共演之间切换，旧存档继续沿用。发 `歌伊菜单` 看常用指令，在私聊发 `歌伊私聊菜单` 看存档、旁白与陪聊设置。详见[更新记录](CHANGELOG.md)。
 
 **所有功能按需启用**——最小配置只需要一个模型渠道，就能得到一个会聊天、有记忆的群聊/私聊角色；其余能力默认关闭或保持保守，想要什么再打开什么。
 
-> 项目维护者的公开主页在爱发电：[gemiabyss](https://ifdian.net/a/gemiabyss)。功能不锁、源码全开，赞助只在额度上留位置，随意。
+> 项目维护者的公开主页在爱发电：[gemiabyss](https://ifdian.net/a/gemiabyss)。感谢支持。
 
 ---
 
@@ -30,9 +32,9 @@
 ## 1. 快速开始
 
 **环境**：OlivOS（QQ / OneBot）、Python 3.11+、至少一个 OpenAI 或 Anthropic 兼容的模型 API。依赖以宿主 OlivOS 环境为准（需要 `requests`）；
-只有「生图」额外需要 Pillow。
+市场包声明 requests、urllib3 和 Pillow，图片卡片还需要中文字体。
 
-1. 把本仓库目录放到 OlivOS 的 `plugin/app/newGeYi/`（目录名必须是 `newGeYi`）。
+1. 已安装 OPK 请跳过本步。使用源码安装时，把本仓库目录放到 OlivOS 的 `plugin/app/newGeYi/`（目录名必须是 `newGeYi`）。
 2. 第一次启动会在 `plugin/data/newGeYi/` 下生成 `config.json`（默认配置）。也可以先把 [`config.example.json`](config.example.json) 复制为
    `plugin/data/newGeYi/config.json`（示例只列常用项；其中 `voice_enabled=false`、`daily_call_budget`/`daily_output_token_budget` 的保守值与代码默认值不同，其余未列出的键用代码默认值，完整默认值见 `config.py`），再填写：
    - `providers[0]` 的 `endpoint` / `model` / `api_key`（密钥也可以不写进文件，改用环境变量，见 [第 4 节](#4-模型渠道配置)）；
@@ -172,7 +174,7 @@
 
 1. **NovelAI 开放接口 token**（`uai_` 开头，积分站生成）：写进环境变量 `GEYI_NAI_TOKEN`，或配置 `image_nai_api_key`，
    或把 `{"nai": "<token>"}` 放进 `plugin/data/NovelAIPainterV9/data/api_keys.json`（与同作者的画图插件共用）。
-2. **角色立绘**：把 `standard.jpg`（必需）、可选的 `travel.jpg` / `ceremony.jpg` / `casual.jpg` 放进 `data/portraits/`，见 [data/portraits/README.md](data/portraits/README.md)。
+2. **角色立绘**：把 `standard.jpg`（必需）、可选的 `travel.jpg` / `ceremony.jpg` / `casual.jpg` 放进 `plugin/data/newGeYi/portraits/`（源码版也支持包内 `data/portraits/`），见 [data/portraits/README.md](data/portraits/README.md)。
    **没有 `standard.jpg` 时生图不会开放。** 仓库不附带任何角色立绘。
 3. 换成自己的角色后，修改 `imagegen/portraits.py`（四款服装描述与适用场景）和 `imagegen/prompt_writer.py` 开头 `SYSTEM_PROMPT` 里对角色与世界观的描述，
    然后用 `python tools/probe_imagegen.py --dry`（只写提示词，不花积分）和不带 `--dry` 的版本**亲眼看图**验收。
