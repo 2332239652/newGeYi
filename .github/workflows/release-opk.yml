@@ -74,4 +74,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c newGeYi.opk.sha256
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file release.md --title "歌伊 $GITHUB_REF_NAME" newGeYi.opk newGeYi.opk.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file release.md --title "newGeYi · 通用 AI 对话框架 $GITHUB_REF_NAME" newGeYi.opk newGeYi.opk.sha256

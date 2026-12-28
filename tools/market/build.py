@@ -79,7 +79,7 @@ def build():
     log = (ROOT / 'CHANGELOG.md').read_text('utf8').split('## ')[1].strip()
     if not log.startswith(tag + '（'):
         raise ValueError('missing changelog')
-    (OUT / 'release.md').write_text(log + '\n\nSHA-256: ' + digest + '\n', encoding='utf8')
+    (OUT / 'release.md').write_text('**newGeYi 是为 OlivOS 打造的通用 AI 对话框架。** 歌伊是随附的示例角色。换上你的人设和世界书，接入一个模型渠道，就能让同一个角色在群里接话、在私聊里陪你续写故事。\n\n- **群聊能跟上多人对话。** 几个人轮流插话时，按发言人和上下文衔接追问，结合长期记忆找回聊过的人和事。\n- **私聊可以像玩 GAL 一样推进剧情。** 从日常聊天切到共演，开启旁白、积累好感、分开存档。下次读档，从上次的场景继续。\n- **让角色发来自拍和语音。** 按需配置图片理解、NovelAI 生图和语音服务，也可以只用文字。\n- **给运营者留足控制权。** 通过可视化面板管理模型渠道，分开配置前台对话和后台记忆整理，支持渠道故障转移。\n\n[安装与配置](https://github.com/2332239652/newGeYi/blob/main/README.md) · 升级前请备份 `plugin/data/newGeYi/`。\n\n## ' + log + '\n\nSHA-256: ' + digest + '\n', encoding='utf8')
     entry = dict(schema_version=1, namespace=NS, repository=REPO, manifest_path='olivos-plugin.json',
                  manifest_ref=tag, trust_tier='community', sync_policy='pinned', status='active',
                  default_channel='stable', releases=[dict(channel='stable', tag=tag, version=version,
