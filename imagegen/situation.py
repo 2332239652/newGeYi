@@ -38,7 +38,7 @@ class Situation:
         hour = local.tm_hour
         period = ('凌晨' if hour < 5 else '清晨' if hour < 8 else '上午' if hour < 11 else '中午' if hour < 14
                   else '下午' if hour < 18 else '傍晚' if hour < 20 else '晚上')
-        lines = [f'【此刻】{time.strftime("%m月%d日 %H:%M", local)}（{period}）；她{_PHASES.get(self.sleep_phase, "醒着")}。',
+        lines = [f'【此刻】{local.tm_mon:02d}月{local.tm_mday:02d}日 {hour:02d}:{local.tm_min:02d}（{period}）；她{_PHASES.get(self.sleep_phase, "醒着")}。',
                  f'【与对方的关系阶段】{self.stage_name()}（{int(self.stage)}/5）']
         if self.mood:
             lines.append(f'【她此刻的心情】{self.mood}')
