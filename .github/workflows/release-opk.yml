@@ -46,10 +46,14 @@ jobs:
           if ($LASTEXITCODE) { throw 'Build failed' }
           python newGeYi/tools/market/smoke.py dist/newGeYi.opk
       - name: Validate the actual OPK and pinned entry
+        working-directory: hub
         run: |
-          New-Item -Type Directory -Force hub/plugins/newGeYi | Out-Null
-          Copy-Item dist/plugins/newGeYi/entry.json hub/plugins/newGeYi/
-          python hub/scripts/validate_entry.py hub/plugins/newGeYi/entry.json --offline --manifest-dir dist/manifests --asset-fixture-dir dist
+          New-Item -ItemType Directory -Force plugins/newGeYi | Out-Null
+          Copy-Item ../dist/plugins/newGeYi/entry.json plugins/newGeYi/
+          python scripts/validate_entry.py plugins/newGeYi/entry.json --offline --manifest-dir ../dist/manifests --asset-fixture-dir ../dist --json > ../dist/audit.json
+          if ($LASTEXITCODE) { throw 'Market check failed' }
+          $audit = Get-Content ../dist/audit.json -Raw | ConvertFrom-Json
+          if (!$audit.ok -or $audit.entries.Count -ne 1 -or $audit.entries[0].namespace -cne 'newGeYi' -or !$audit.entries[0].audit.ci_passed) { throw 'Missing successful newGeYi audit' }
       - uses: actions/upload-artifact@v4
         with:
           name: reviewed-opk
